@@ -61,6 +61,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: feed
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       # Plain git instead of actions/checkout: its credential cleanup runs `git submodule foreach`,
       # which fails on the app repository's .repos/ gitlinks that have no .gitmodules entry.
@@ -110,6 +111,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: feed
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       # Plain git for the same reason as in `check`. The key file is deleted when this step ends, so
       # `vp i` and the build cannot use it. The build number is the commit count, so the history is
@@ -134,6 +136,7 @@ jobs:
       - name: No deploy key or token is left behind
         run: |
           rm -f "$RUNNER_TEMP/deploy-key"
+          if [ -e "$RUNNER_TEMP/deploy-key" ]; then echo "deploy key still on disk"; exit 1; fi
           for repo in app feed; do
             if git -C "$repo" config --get-regexp '^(core\.sshcommand|http\..*\.extraheader)$'; then
               echo "credentials persisted in $repo"; exit 1
@@ -228,34 +231,93 @@ jobs:
       SHA: ${{ needs.check.outputs.sha }}
       MODE: ${{ needs.ship.outputs.mode }}
       BUILD: ${{ needs.ship.outputs.build }}
+      BRANCH: ${{ github.event.repository.default_branch }}
     steps:
+      - name: Ship outputs are well formed
+        run: |
+          case "$MODE" in ota|build) ;; *) echo "unexpected mode '$MODE'"; exit 1 ;; esac
+          case "$BUILD" in ''|*[!0-9]*) echo "bad build number"; exit 1 ;; esac
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "bad commit"; exit 1; }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: feed
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.ship.outputs.mode == 'build'
         with:
           name: release
           path: ${{ runner.temp }}/release
+      # The artifact comes from a job that ran app dependency code. Only the newest entry's checked
+      # fields are taken from it; every other part of source.json comes from this repository.
       - name: Release it and update source.json
         if: needs.ship.outputs.mode == 'build'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          case "$BUILD" in ''|*[!0-9]*) echo "bad build number"; exit 1 ;; esac
           out="$RUNNER_TEMP/release"
           tag="ios-$BUILD"
           asset="Nightshift-$BUILD.ipa"
           url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$asset"
+          test -d "$out" && test ! -L "$out"
+          if [ -n "$(find "$out" -mindepth 1 ! -type f -print -quit)" ]; then
+            echo "artifact holds a symlink or directory"; exit 1
+          fi
+          for name in "$asset" Nightshift-ios.fingerprint source.json; do test -f "$out/$name"; done
+          runtime="$(cat "$out/Nightshift-ios.fingerprint")"
+          [[ "$runtime" =~ ^[0-9a-f]{40}$ ]] || { echo "bad fingerprint file"; exit 1; }
           hash="$(sha256sum "$out/$asset" | cut -d' ' -f1)"
-          jq -e --arg url "$url" --arg sha "$SHA" --arg hash "$hash" \
-            '.apps[0].versions[0] | .downloadURL == $url and .commit == $sha and .sha256 == $hash' \
-            "$out/source.json" > /dev/null
-          cp "$out/source.json" feed/source.json
+          size="$(stat -c %s "$out/$asset")"
+          trusted=feed/source.json
+          if [ ! -f "$trusted" ]; then echo "first release: no source.json yet"; trusted=/dev/null; fi
+          jq -n --slurpfile trusted "$trusted" --slurpfile artifact "$out/source.json" \
+            --arg version "0.4.$BUILD" --arg build "$BUILD" --arg runtime "$runtime" \
+            --arg url "$url" --arg hash "$hash" --argjson size "$size" --arg sha "$SHA" \
+            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg day "$(date -u +%Y-%m-%d)" \
+            --arg sourceURL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$BRANCH/source.json" '
+            def text: type == "string" and length > 0 and length < 2000;
+            def check(ok; what): if ok then . else error("artifact source.json: bad \(what)") end;
+            ($artifact | check(length == 1; "document") | .[0]) as $doc
+            | ($doc | check(type == "object" and (.apps | type) == "array"; "document")
+              | .apps[0] | check(type == "object" and (.versions | type) == "array"; "app")) as $app
+            | ($app.versions[0] | check(type == "object"; "entry")
+              | check(.version == $version; "version")
+              | check((.buildVersion | tostring) == $build; "buildVersion")
+              | check(.runtimeVersion == $runtime and ($runtime | test("^[0-9a-f]{40}$")); "runtimeVersion")
+              | check(.minOSVersion == null or (.minOSVersion | text and test("^[0-9]+(\\.[0-9]+){0,2}$")); "minOSVersion")
+              ) as $v
+            # The .ipa decides its permissions; SideStore refuses one that differs from the entry.
+            | ($app.appPermissions | check(type == "object"
+                and (.entitlements | type == "array" and all(.[]; text))
+                and (.privacy | type == "object" and all(to_entries[]; (.key | test("^NS[A-Za-z]+UsageDescription$")) and (.value | text)));
+                "appPermissions")) as $permissions
+            | {version: $version, buildVersion: $build, date: $date,
+               localizedDescription: "Nightshift \($version), built \($day)",
+               downloadURL: $url, size: $size, sha256: $hash}
+              + (if $v.minOSVersion then {minOSVersion: $v.minOSVersion} else {} end)
+              + {runtimeVersion: $runtime, commit: $sha}
+            | . as $entry
+            | if ($trusted | length) == 1 then
+                $trusted[0]
+                | check($app.bundleIdentifier == .apps[0].bundleIdentifier; "bundleIdentifier")
+                | .apps[0].appPermissions = $permissions
+                | .apps[0].versions = ([$entry] + [.apps[0].versions[] | select(.buildVersion != $build)])[0:10]
+              else
+                # First release: the app header is taken from the artifact, only plain text fields.
+                {name: "Nightshift", identifier: "app.nightshift.source", sourceURL: $sourceURL,
+                 website: $doc.website, iconURL: $doc.iconURL,
+                 apps: [($app | {name, bundleIdentifier, developerName, subtitle, localizedDescription,
+                   iconURL, tintColor, category}
+                   | check(all(.[]; text); "app header")
+                   | . + {versions: [$entry], appPermissions: $permissions})],
+                 news: []}
+                | check(all(.website, .iconURL, .apps[0].iconURL; text and test("^https://[^\\s]+$"));
+                  "source header")
+              end' > "$RUNNER_TEMP/source.json"
           gh release create "$tag" "$out/$asset" "$out/Nightshift-ios.fingerprint" \
             --repo "$GITHUB_REPOSITORY" --title "Nightshift iOS build $BUILD" \
             --notes "Nightshift 0.4.$BUILD, built $(date -u +%Y-%m-%d). Install through the SideStore source."
+          mv "$RUNNER_TEMP/source.json" feed/source.json
       - name: Record what shipped
         env:
           GH_TOKEN: ${{ github.token }}
@@ -269,4 +331,4 @@ jobs:
           if git diff --cached --quiet; then echo "nothing new to record"; exit 0; fi
           git commit -m "ship $SHA ($MODE)"
           auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin "HEAD:refs/heads/$BRANCH"
