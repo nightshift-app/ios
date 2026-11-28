@@ -16,6 +16,18 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.4.16080",
+          "buildVersion": "16080",
+          "date": "2026-11-28T20:24:51Z",
+          "localizedDescription": "Nightshift 0.4.16080, built 2026-11-28",
+          "downloadURL": "https://github.com/nightshift-app/ios/releases/download/ios-16080/Nightshift-16080.ipa",
+          "size": 42972157,
+          "sha256": "fa41d143345ed128a68238d023d92ced0357ea5cfa4d2db5d03fcde888d12c35",
+          "minOSVersion": "18.0",
+          "runtimeVersion": "9d073f699a91456ef4d0569fd0e6f94be7aa73a9",
+          "commit": "aa1b30677adb2f075086b90c5df9cef9289d21b9"
+        },
+        {
           "version": "0.4.16076",
           "buildVersion": "16076",
           "date": "2026-11-28T17:23:34Z",
