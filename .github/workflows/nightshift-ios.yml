@@ -236,8 +236,9 @@ jobs:
       - name: Ship outputs are well formed
         run: |
           case "$MODE" in ota|build) ;; *) echo "unexpected mode '$MODE'"; exit 1 ;; esac
-          case "$BUILD" in ''|*[!0-9]*) echo "bad build number"; exit 1 ;; esac
+          if [ "$MODE" = build ]; then case "$BUILD" in ''|*[!0-9]*) echo "bad build number"; exit 1 ;; esac; fi
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "bad commit"; exit 1; }
+          [ -n "$BRANCH" ] || { echo "no default branch"; exit 1; }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: feed
@@ -259,7 +260,7 @@ jobs:
           tag="ios-$BUILD"
           asset="Nightshift-$BUILD.ipa"
           url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$asset"
-          test -d "$out" && test ! -L "$out"
+          { [ -d "$out" ] && [ ! -L "$out" ]; } || { echo "artifact directory missing"; exit 1; }
           if [ -n "$(find "$out" -mindepth 1 ! -type f -print -quit)" ]; then
             echo "artifact holds a symlink or directory"; exit 1
           fi
@@ -269,13 +270,14 @@ jobs:
           hash="$(sha256sum "$out/$asset" | cut -d' ' -f1)"
           size="$(stat -c %s "$out/$asset")"
           trusted=feed/source.json
-          if [ ! -f "$trusted" ]; then echo "first release: no source.json yet"; trusted=/dev/null; fi
-          jq -n --slurpfile trusted "$trusted" --slurpfile artifact "$out/source.json" \
+          first=false
+          if [ ! -e "$trusted" ]; then echo "first release: no source.json yet"; first=true; trusted=/dev/null; fi
+          jq -n --argjson first "$first" --slurpfile trusted "$trusted" --slurpfile artifact "$out/source.json" \
             --arg version "0.4.$BUILD" --arg build "$BUILD" --arg runtime "$runtime" \
             --arg url "$url" --arg hash "$hash" --argjson size "$size" --arg sha "$SHA" \
             --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg day "$(date -u +%Y-%m-%d)" \
             --arg sourceURL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$BRANCH/source.json" '
-            def text: type == "string" and length > 0 and length < 2000;
+            def text: type == "string" and length > 0 and length < 2000 and (test("[[:cntrl:]]") | not);
             def check(ok; what): if ok then . else error("artifact source.json: bad \(what)") end;
             ($artifact | check(length == 1; "document") | .[0]) as $doc
             | ($doc | check(type == "object" and (.apps | type) == "array"; "document")
@@ -288,8 +290,8 @@ jobs:
               ) as $v
             # The .ipa decides its permissions; SideStore refuses one that differs from the entry.
             | ($app.appPermissions | check(type == "object"
-                and (.entitlements | type == "array" and all(.[]; text))
-                and (.privacy | type == "object" and all(to_entries[]; (.key | test("^NS[A-Za-z]+UsageDescription$")) and (.value | text)));
+                and (.entitlements | type == "array" and length <= 64 and all(.[]; text and test("^[A-Za-z0-9._:*-]{1,200}$")))
+                and (.privacy | type == "object" and length <= 64 and all(to_entries[]; (.key | text and test("^NS[A-Za-z]+UsageDescription$")) and (.value | text)));
                 "appPermissions")) as $permissions
             | {version: $version, buildVersion: $build, date: $date,
                localizedDescription: "Nightshift \($version), built \($day)",
@@ -297,11 +299,11 @@ jobs:
               + (if $v.minOSVersion then {minOSVersion: $v.minOSVersion} else {} end)
               + {runtimeVersion: $runtime, commit: $sha}
             | . as $entry
-            | if ($trusted | length) == 1 then
-                $trusted[0]
+            | if ($first | not) then
+                $trusted | check(length == 1; "trusted source.json") | .[0]
                 | check($app.bundleIdentifier == .apps[0].bundleIdentifier; "bundleIdentifier")
                 | .apps[0].appPermissions = $permissions
-                | .apps[0].versions = ([$entry] + [.apps[0].versions[] | select(.buildVersion != $build)])[0:10]
+                | .apps[0].versions = ([$entry] + [.apps[0].versions[] | select((.buildVersion | tostring) != $build)])[0:10]
               else
                 # First release: the app header is taken from the artifact, only plain text fields.
                 {name: "Nightshift", identifier: "app.nightshift.source", sourceURL: $sourceURL,
