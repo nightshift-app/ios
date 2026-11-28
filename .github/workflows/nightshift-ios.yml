@@ -29,6 +29,8 @@ env:
   APP_REPOSITORY: AffanShaikhsurab/nightshift
   APP_REF: ${{ inputs.ref || 'main' }}
   FORCE_BUILD: ${{ inputs.build || false }}
+  # https://api.github.com/meta ssh_keys; pinned so the deploy key only ever talks to GitHub.
+  GITHUB_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
 jobs:
   check:
     name: New commits?
@@ -42,18 +44,20 @@ jobs:
         with:
           path: feed
           persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          repository: ${{ env.APP_REPOSITORY }}
-          ref: ${{ env.APP_REF }}
-          ssh-key: ${{ secrets.NIGHTSHIFT_DEPLOY_KEY }}
-          persist-credentials: false
-          path: app
-          sparse-checkout: README.md
-          filter: blob:none
+      # Plain git instead of actions/checkout: its credential cleanup runs `git submodule foreach`,
+      # which fails on the app repository's .repos/ gitlinks that have no .gitmodules entry.
       - id: head
+        env:
+          DEPLOY_KEY: ${{ secrets.NIGHTSHIFT_DEPLOY_KEY }}
         run: |
-          sha="$(git -C app rev-parse HEAD)"
+          key="$RUNNER_TEMP/deploy-key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$DEPLOY_KEY" > "$key")
+          echo "github.com $GITHUB_HOST_KEY" > "$RUNNER_TEMP/github-known-hosts"
+          export GIT_SSH_COMMAND="ssh -i '$key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$RUNNER_TEMP/github-known-hosts'"
+          git init -q app
+          git -C app fetch -q --no-tags --depth=1 --filter=tree:0 "git@github.com:$APP_REPOSITORY.git" "$APP_REF"
+          sha="$(git -C app rev-parse FETCH_HEAD)"
           last="$(cat feed/last-sha 2>/dev/null || true)"
           run=true
           if [ "$sha" = "$last" ] && [ "$FORCE_BUILD" != "true" ]; then run=false; fi
@@ -81,19 +85,27 @@ jobs:
         with:
           path: feed
           persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          repository: ${{ env.APP_REPOSITORY }}
-          ref: ${{ needs.check.outputs.sha }}
-          ssh-key: ${{ secrets.NIGHTSHIFT_DEPLOY_KEY }}
-          # Checkout deletes the key when it finishes, so `vp i` and the build cannot use it.
-          persist-credentials: false
-          path: app
-          # The build number is the commit count, so the history is needed (blobs are not).
-          fetch-depth: 0
-          filter: blob:none
+      # Plain git for the same reason as in `check`. The key file is deleted when this step ends, so
+      # `vp i` and the build cannot use it. The build number is the commit count, so the history is
+      # fetched (blobs only for this commit's tree, during the checkout).
+      - name: Check out the app repository
+        env:
+          DEPLOY_KEY: ${{ secrets.NIGHTSHIFT_DEPLOY_KEY }}
+        run: |
+          key="$RUNNER_TEMP/deploy-key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$DEPLOY_KEY" > "$key")
+          echo "github.com $GITHUB_HOST_KEY" > "$RUNNER_TEMP/github-known-hosts"
+          export GIT_SSH_COMMAND="ssh -i '$key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$RUNNER_TEMP/github-known-hosts'"
+          git init -q app
+          git -C app remote add origin "git@github.com:$APP_REPOSITORY.git"
+          git -C app config remote.origin.promisor true
+          git -C app config remote.origin.partialclonefilter blob:none
+          git -C app fetch -q --no-tags --filter=blob:none origin "$SHA"
+          git -C app checkout -q --detach "$SHA"
       - name: No deploy key or token is left behind
         run: |
+          if [ -e "$RUNNER_TEMP/deploy-key" ]; then echo "deploy key file left behind"; exit 1; fi
           for repo in app feed; do
             if git -C "$repo" config --get-regexp '^(core\.sshcommand|http\..*\.extraheader)$'; then
               echo "credentials persisted in $repo"; exit 1
