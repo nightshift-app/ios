@@ -114,7 +114,9 @@ jobs:
           ssh-add -D 2>/dev/null || true
       - uses: voidzero-dev/setup-vp@68f39c78aaf39be468cabd2afb09c162574c84af # v1.21.2
         with:
+          version-file: app/package.json
           node-version-file: app/package.json
+          run-install: false
       - name: Install dependencies
         working-directory: app
         run: vp i --frozen-lockfile
