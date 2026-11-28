@@ -1,0 +1,44 @@
+{
+  "name": "Nightshift",
+  "identifier": "app.nightshift.source",
+  "sourceURL": "https://raw.githubusercontent.com/nightshift-app/ios/main/source.json",
+  "website": "https://nightshift-app.github.io/",
+  "iconURL": "https://nightshift-app.github.io/assets/icon-512.png",
+  "apps": [
+    {
+      "name": "Nightshift",
+      "bundleIdentifier": "com.affanshaikhsurab.nightshift",
+      "developerName": "Nightshift",
+      "subtitle": "Your coding agents, from your phone.",
+      "localizedDescription": "Start factory runs, approve plans and wake your cloud machine from the iPhone. Pairing-only build for a free Apple ID.",
+      "iconURL": "https://nightshift-app.github.io/assets/icon-512.png",
+      "tintColor": "#f6c768",
+      "category": "developer",
+      "versions": [
+        {
+          "version": "0.4.16072",
+          "buildVersion": "16072",
+          "date": "2026-11-28T12:57:50.797Z",
+          "localizedDescription": "Nightshift 0.4.16072, built 2026-11-28",
+          "downloadURL": "https://github.com/nightshift-app/ios/releases/download/ios-16072/Nightshift-16072.ipa",
+          "size": 42970170,
+          "sha256": "becaa3a0d2d1997aca121b8cb8eb84f1edc4bf02d4ba7e21b6fe5a7a5f506e73",
+          "minOSVersion": "18.0",
+          "runtimeVersion": "26eb96ce85070771fb6acba6dc9f1f59418366df",
+          "commit": "9054e77054c2148ef79e1afb0e7cabd02d01428e"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCameraUsageDescription": "Allow Nightshift to access your camera so you can scan pairing QR codes.",
+          "NSFaceIDUsageDescription": "Allow Nightshift to access your Face ID biometric data.",
+          "NSLocalNetworkUsageDescription": "Allow T3 Code to connect to T3 Code servers on your local network or tailnet.",
+          "NSMicrophoneUsageDescription": "Allow T3 Code to use your microphone for voice input.",
+          "NSPhotoLibraryAddUsageDescription": "Allow T3 Code to save images to your photo library."
+        }
+      }
+    }
+  ],
+  "news": []
+}
