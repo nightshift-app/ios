@@ -1,0 +1,181 @@
+# Nightshift iPhone updates, run from a PUBLIC repository (nightshift-app/ios), where GitHub-hosted
+# runners, macOS included, cost nothing. Copy this file to .github/workflows/nightshift-ios.yml there.
+# See docs/operations/nightshift-ios-updates.md for the one-time setup and what becomes public.
+#
+# Every hour (or by hand) it looks at AffanShaikhsurab/nightshift main. JavaScript-only changes go out
+# as an EAS Update the installed app downloads by itself; a change to native code (a new runtime
+# fingerprint) builds a new unsigned .ipa, releases it here and adds it to source.json, which SideStore
+# reads. OTA and build run in one job on one OS with one environment, so their fingerprints agree.
+# Logs of a public repository are public: never echo secrets or private file contents.
+name: Nightshift iOS
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or commit of the app repository
+        default: main
+      build:
+        description: Build a new .ipa even when only JavaScript changed
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: nightshift-ios
+  cancel-in-progress: false
+env:
+  APP_REPOSITORY: AffanShaikhsurab/nightshift
+  APP_REF: ${{ inputs.ref || 'main' }}
+  FORCE_BUILD: ${{ inputs.build || false }}
+jobs:
+  check:
+    name: New commits?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.head.outputs.sha }}
+      run: ${{ steps.head.outputs.run }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: feed
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ env.APP_REPOSITORY }}
+          ref: ${{ env.APP_REF }}
+          ssh-key: ${{ secrets.NIGHTSHIFT_DEPLOY_KEY }}
+          persist-credentials: false
+          path: app
+          sparse-checkout: README.md
+          filter: blob:none
+      - id: head
+        run: |
+          sha="$(git -C app rev-parse HEAD)"
+          last="$(cat feed/last-sha 2>/dev/null || true)"
+          run=true
+          if [ "$sha" = "$last" ] && [ "$FORCE_BUILD" != "true" ]; then run=false; fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "head $sha, last shipped ${last:-none}, run $run"
+
+  ship:
+    name: OTA or new .ipa
+    needs: check
+    if: needs.check.outputs.run == 'true'
+    runs-on: macos-26
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    # Only the values the fingerprint hashes live here. Each token is given to the step that uses it,
+    # so dependency install scripts and the Xcode build never see the others.
+    env:
+      SHA: ${{ needs.check.outputs.sha }}
+      NIGHTSHIFT_EXPO_OWNER: ${{ vars.NIGHTSHIFT_EXPO_OWNER }}
+      NIGHTSHIFT_EAS_PROJECT_ID: ${{ vars.NIGHTSHIFT_EAS_PROJECT_ID }}
+      EXPO_PUBLIC_NIGHTSHIFT_SENTRY_DSN: ${{ vars.EXPO_PUBLIC_NIGHTSHIFT_SENTRY_DSN }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: feed
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ env.APP_REPOSITORY }}
+          ref: ${{ needs.check.outputs.sha }}
+          ssh-key: ${{ secrets.NIGHTSHIFT_DEPLOY_KEY }}
+          # Checkout deletes the key when it finishes, so `vp i` and the build cannot use it.
+          persist-credentials: false
+          path: app
+          # The build number is the commit count, so the history is needed (blobs are not).
+          fetch-depth: 0
+          filter: blob:none
+      - name: No deploy key or token is left behind
+        run: |
+          for repo in app feed; do
+            if git -C "$repo" config --get-regexp '^(core\.sshcommand|http\..*\.extraheader)$'; then
+              echo "credentials persisted in $repo"; exit 1
+            fi
+          done
+          ssh-add -D 2>/dev/null || true
+      - uses: voidzero-dev/setup-vp@68f39c78aaf39be468cabd2afb09c162574c84af # v1.21.2
+        with:
+          node-version-file: app/package.json
+      - name: Install dependencies
+        working-directory: app
+        run: vp i --frozen-lockfile
+      # Resolved on the fresh checkout, the state every later run compares against: `expo prebuild`
+      # in the build step adds an ios/ directory that a later resolve would hash too.
+      - name: Runtime fingerprint of this commit
+        id: runtime
+        working-directory: app
+        run: |
+          runtime="$(bash scripts/fork-mobile-ota.sh --print-runtime)"
+          test -n "$runtime"
+          echo "value=$runtime" >> "$GITHUB_OUTPUT"
+      - name: JavaScript update, when the installed build can run it
+        id: ota
+        working-directory: app
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          NIGHTSHIFT_UPDATE_MESSAGE: Nightshift ${{ needs.check.outputs.sha }}
+          RUNTIME: ${{ steps.runtime.outputs.value }}
+        run: |
+          expect="$(node -e 'const s=require("../feed/source.json");console.log(s.apps[0].versions[0].runtimeVersion??"")' 2>/dev/null || true)"
+          echo "this commit $RUNTIME, installed build ${expect:-none}"
+          if [ -z "$expect" ] || [ "$RUNTIME" != "$expect" ] || [ "$FORCE_BUILD" = "true" ]; then
+            echo "mode=build" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          set +e; bash scripts/fork-mobile-ota.sh --expect-runtime "$expect"; code=$?; set -e
+          if [ "$code" = 0 ]; then echo "mode=ota" >> "$GITHUB_OUTPUT"
+          elif [ "$code" = 3 ]; then echo "mode=build" >> "$GITHUB_OUTPUT"
+          else exit "$code"; fi
+      - name: Build the unsigned .ipa
+        if: steps.ota.outputs.mode == 'build'
+        working-directory: app
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          RUNTIME: ${{ steps.runtime.outputs.value }}
+        run: |
+          OUT_DIR="$RUNNER_TEMP/ios" bash scripts/fork-ios-build.sh
+          # The next run compares its fresh-checkout runtime with this build's embedded one. If they
+          # differ, no OTA would ever reach this build and every run would rebuild: stop instead.
+          embedded="$(cat "$RUNNER_TEMP/ios/Nightshift-ios.fingerprint")"
+          echo "embedded $embedded, fresh checkout $RUNTIME"
+          test "$embedded" = "$RUNTIME"
+      - name: Release it and update source.json
+        if: steps.ota.outputs.mode == 'build'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          build="$(git -C app rev-list --count HEAD)"
+          tag="ios-$build"
+          asset="Nightshift-$build.ipa"
+          day="$(date -u +%Y-%m-%d)"
+          cp "$RUNNER_TEMP/ios/Nightshift-unsigned.ipa" "$RUNNER_TEMP/$asset"
+          # Notes stay generic (version and date): this repository is public, the app's is not.
+          node app/scripts/fork-sidestore-source.ts --require-updates \
+            --ipa "$RUNNER_TEMP/$asset" \
+            --download-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$asset" \
+            --source feed/source.json --out feed/source.json --commit "$SHA"
+          gh release create "$tag" "$RUNNER_TEMP/$asset" "$RUNNER_TEMP/ios/Nightshift-ios.fingerprint" \
+            --repo "$GITHUB_REPOSITORY" --title "Nightshift iOS build $build" \
+            --notes "Nightshift 0.4.$build, built $day. Install through the SideStore source."
+      - name: Record what shipped
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ steps.ota.outputs.mode }}
+        run: |
+          echo "$SHA" > feed/last-sha
+          cd feed
+          git config user.name "nightshift-ios[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add last-sha
+          if [ -f source.json ]; then git add source.json; fi
+          if git diff --cached --quiet; then echo "nothing new to record"; exit 0; fi
+          git commit -m "ship $SHA ($MODE)"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push
