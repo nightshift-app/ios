@@ -80,6 +80,10 @@ jobs:
       NIGHTSHIFT_EXPO_OWNER: ${{ vars.NIGHTSHIFT_EXPO_OWNER }}
       NIGHTSHIFT_EAS_PROJECT_ID: ${{ vars.NIGHTSHIFT_EAS_PROJECT_ID }}
       EXPO_PUBLIC_NIGHTSHIFT_SENTRY_DSN: ${{ vars.EXPO_PUBLIC_NIGHTSHIFT_SENTRY_DSN }}
+      # Nightshift Connect (apps/mobile/nightshift.config.ts); without them the app ships without it.
+      NIGHTSHIFT_RELAY_URL: ${{ vars.NIGHTSHIFT_RELAY_URL }}
+      NIGHTSHIFT_CLERK_PUBLISHABLE_KEY: ${{ vars.NIGHTSHIFT_CLERK_PUBLISHABLE_KEY }}
+      NIGHTSHIFT_CLERK_JWT_TEMPLATE: ${{ vars.NIGHTSHIFT_CLERK_JWT_TEMPLATE }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
