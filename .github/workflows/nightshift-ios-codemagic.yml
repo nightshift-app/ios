@@ -49,9 +49,13 @@ jobs:
           mkdir -p "$out"
           api="https://codemagic.io/api/v3/builds/$CODEMAGIC_BUILD_ID"
           build="$(curl -fsS -H "x-auth-token: $CODEMAGIC_API_TOKEN" "$api")"
+          # `publishing` is the build's cleanup (cache upload) after every step has passed; the files exist.
           echo "$build" | jq -e --arg app "$CODEMAGIC_APP_ID" '.data
-            | .status == "finished" and .app_id == $app and .workflow.id == "ios-release"' > /dev/null \
+            | (.status == "finished" or .status == "publishing") and .app_id == $app and .workflow.id == "ios-release"' > /dev/null \
             || { echo "not a finished ios-release build of the Nightshift app"; exit 1; }
+          curl -fsS -H "x-auth-token: $CODEMAGIC_API_TOKEN" "$api/actions" \
+            | jq -e '[.data[] | select(.name != "Cleaning up")] | length > 0 and all(.status == "success")' > /dev/null \
+            || { echo "a build step did not succeed"; exit 1; }
           echo "$build" | jq -r '.data.artifacts[] | [.name, .short_lived_download_url] | @tsv' > "$RUNNER_TEMP/artifacts.tsv"
           ipa=""
           bundle=""
