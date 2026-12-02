@@ -1,0 +1,161 @@
+# Publishes a Nightshift iOS build made on Codemagic (the `ios-release` workflow in
+# AffanShaikhsurab/nightshift's codemagic.yaml): downloads its .ipa and source.json with the Codemagic
+# API, then releases `ios-<build>` here and updates source.json. This is the same release step as
+# `publish` in nightshift-ios.yml. The Codemagic job runs app dependency code and holds no write
+# access here; this job runs none. Run by hand with the Codemagic build id.
+# Logs of a public repository are public: never echo secrets or private file contents.
+name: Nightshift iOS (Codemagic release)
+on:
+  workflow_dispatch:
+    inputs:
+      codemagic_build:
+        description: Id of a finished Codemagic ios-release build
+        required: true
+      dry_run:
+        description: Check and print the new source.json entry without releasing
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: nightshift-ios
+  cancel-in-progress: false
+env:
+  CODEMAGIC_APP_ID: 6b02ecb6d8094a467b580753
+  CODEMAGIC_BUILD_ID: ${{ inputs.codemagic_build }}
+  BRANCH: ${{ github.event.repository.default_branch }}
+jobs:
+  publish:
+    name: Download, release and record
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Inputs are well formed
+        run: |
+          [[ "$CODEMAGIC_BUILD_ID" =~ ^[0-9a-f]{24}$ ]] || { echo "bad Codemagic build id"; exit 1; }
+          [ -n "$BRANCH" ] || { echo "no default branch"; exit 1; }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: feed
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Download the build's files from Codemagic
+        env:
+          CODEMAGIC_API_TOKEN: ${{ secrets.CODEMAGIC_API_TOKEN }}
+        run: |
+          out="$RUNNER_TEMP/release"
+          mkdir -p "$out"
+          api="https://codemagic.io/api/v3/builds/$CODEMAGIC_BUILD_ID"
+          build="$(curl -fsS -H "x-auth-token: $CODEMAGIC_API_TOKEN" "$api")"
+          echo "$build" | jq -e --arg app "$CODEMAGIC_APP_ID" '.data
+            | .status == "finished" and .app_id == $app and .workflow.id == "ios-release"' > /dev/null \
+            || { echo "not a finished ios-release build of the Nightshift app"; exit 1; }
+          echo "$build" | jq -r '.data.artifacts[] | [.name, .short_lived_download_url] | @tsv' > "$RUNNER_TEMP/artifacts.tsv"
+          ipa=""
+          while IFS=$'\t' read -r name url; do
+            case "$name" in
+              Nightshift-*.ipa) [[ "$name" =~ ^Nightshift-[0-9]+\.ipa$ ]] || { echo "bad .ipa name"; exit 1; }; ipa="$name" ;;
+              Nightshift-ios.fingerprint | Nightshift-ios.commit | source.json) ;;
+              *) echo "unexpected artifact: $name"; exit 1 ;;
+            esac
+            curl -fsS -o "$out/$name" "$url"
+          done < "$RUNNER_TEMP/artifacts.tsv"
+          [ -n "$ipa" ] || { echo "no .ipa among the artifacts"; exit 1; }
+          build_number="${ipa#Nightshift-}"; build_number="${build_number%.ipa}"
+          sha="$(cat "$out/Nightshift-ios.commit")"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "bad commit file"; exit 1; }
+          echo "BUILD=$build_number" >> "$GITHUB_ENV"
+          echo "SHA=$sha" >> "$GITHUB_ENV"
+          echo "MODE=build" >> "$GITHUB_ENV"
+          echo "Codemagic build $CODEMAGIC_BUILD_ID: build $build_number of $sha"
+      # The files come from a Codemagic job that ran app dependency code. Only the newest entry's checked
+      # fields are taken from them; every other part of source.json comes from this repository.
+      - name: Release it and update source.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          out="$RUNNER_TEMP/release"
+          tag="ios-$BUILD"
+          asset="Nightshift-$BUILD.ipa"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$asset"
+          { [ -d "$out" ] && [ ! -L "$out" ]; } || { echo "artifact directory missing"; exit 1; }
+          if [ -n "$(find "$out" -mindepth 1 ! -type f -print -quit)" ]; then
+            echo "artifact holds a symlink or directory"; exit 1
+          fi
+          for name in "$asset" Nightshift-ios.fingerprint source.json; do test -f "$out/$name"; done
+          runtime="$(cat "$out/Nightshift-ios.fingerprint")"
+          [[ "$runtime" =~ ^[0-9a-f]{40}$ ]] || { echo "bad fingerprint file"; exit 1; }
+          hash="$(sha256sum "$out/$asset" | cut -d' ' -f1)"
+          size="$(stat -c %s "$out/$asset")"
+          trusted=feed/source.json
+          first=false
+          if [ ! -e "$trusted" ]; then echo "first release: no source.json yet"; first=true; trusted=/dev/null; fi
+          jq -n --argjson first "$first" --slurpfile trusted "$trusted" --slurpfile artifact "$out/source.json" \
+            --arg version "0.4.$BUILD" --arg build "$BUILD" --arg runtime "$runtime" \
+            --arg url "$url" --arg hash "$hash" --argjson size "$size" --arg sha "$SHA" \
+            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg day "$(date -u +%Y-%m-%d)" \
+            --arg sourceURL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$BRANCH/source.json" '
+            def text: type == "string" and length > 0 and length < 2000 and (test("[[:cntrl:]]") | not);
+            def check(ok; what): if ok then . else error("artifact source.json: bad \(what)") end;
+            ($artifact | check(length == 1; "document") | .[0]) as $doc
+            | ($doc | check(type == "object" and (.apps | type) == "array"; "document")
+              | .apps[0] | check(type == "object" and (.versions | type) == "array"; "app")) as $app
+            | ($app.versions[0] | check(type == "object"; "entry")
+              | check(.version == $version; "version")
+              | check((.buildVersion | tostring) == $build; "buildVersion")
+              | check(.runtimeVersion == $runtime and ($runtime | test("^[0-9a-f]{40}$")); "runtimeVersion")
+              | check(.minOSVersion == null or (.minOSVersion | text and test("^[0-9]+(\\.[0-9]+){0,2}$")); "minOSVersion")
+              ) as $v
+            # The .ipa decides its permissions; SideStore refuses one that differs from the entry.
+            | ($app.appPermissions | check(type == "object"
+                and (.entitlements | type == "array" and length <= 64 and all(.[]; text and test("^[A-Za-z0-9._:*-]{1,200}$")))
+                and (.privacy | type == "object" and length <= 64 and all(to_entries[]; (.key | text and test("^NS[A-Za-z]+UsageDescription$")) and (.value | text)));
+                "appPermissions")) as $permissions
+            | {version: $version, buildVersion: $build, date: $date,
+               localizedDescription: "Nightshift \($version), built \($day)",
+               downloadURL: $url, size: $size, sha256: $hash}
+              + (if $v.minOSVersion then {minOSVersion: $v.minOSVersion} else {} end)
+              + {runtimeVersion: $runtime, commit: $sha}
+            | . as $entry
+            | if ($first | not) then
+                $trusted | check(length == 1; "trusted source.json") | .[0]
+                | check($app.bundleIdentifier == .apps[0].bundleIdentifier; "bundleIdentifier")
+                | .apps[0].appPermissions = $permissions
+                | .apps[0].versions = ([$entry] + [.apps[0].versions[] | select((.buildVersion | tostring) != $build)])[0:10]
+              else
+                # First release: the app header is taken from the artifact, only plain text fields.
+                {name: "Nightshift", identifier: "app.nightshift.source", sourceURL: $sourceURL,
+                 website: $doc.website, iconURL: $doc.iconURL,
+                 apps: [($app | {name, bundleIdentifier, developerName, subtitle, localizedDescription,
+                   iconURL, tintColor, category}
+                   | check(all(.[]; text); "app header")
+                   | . + {versions: [$entry], appPermissions: $permissions})],
+                 news: []}
+                | check(all(.website, .iconURL, .apps[0].iconURL; text and test("^https://[^\\s]+$"));
+                  "source header")
+              end' > "$RUNNER_TEMP/source.json"
+          if [ "$DRY_RUN" = true ]; then
+            echo "dry run: would release $tag from $SHA and write source.json; nothing published"; jq -c '.apps[0].versions[0]' "$RUNNER_TEMP/source.json"; exit 0
+          fi
+          gh release create "$tag" "$out/$asset" "$out/Nightshift-ios.fingerprint" \
+            --repo "$GITHUB_REPOSITORY" --title "Nightshift iOS build $BUILD" \
+            --notes "Nightshift 0.4.$BUILD, built $(date -u +%Y-%m-%d). Install through the SideStore source."
+          mv "$RUNNER_TEMP/source.json" feed/source.json
+      - name: Record what shipped
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$SHA" > feed/last-sha
+          cd feed
+          git config user.name "nightshift-ios[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add last-sha
+          if [ -f source.json ]; then git add source.json; fi
+          if git diff --cached --quiet; then echo "nothing new to record"; exit 0; fi
+          git commit -m "ship $SHA (build, codemagic $CODEMAGIC_BUILD_ID)"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin "HEAD:refs/heads/$BRANCH"
