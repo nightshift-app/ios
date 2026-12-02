@@ -1,18 +1,24 @@
-# Nightshift iPhone updates, run from a PUBLIC repository (nightshift-app/ios), where GitHub-hosted
-# runners, macOS included, cost nothing. Copy this file to .github/workflows/nightshift-ios.yml there.
-# See docs/operations/nightshift-ios-updates.md for the one-time setup and what becomes public.
+# Nightshift iPhone updates, run from a PUBLIC repository (nightshift-app/ios). Copy this file to
+# .github/workflows/nightshift-ios.yml there. See docs/operations/nightshift-ios-updates.md for the
+# one-time setup and what becomes public.
 #
-# Every hour (or by hand) it looks at AffanShaikhsurab/nightshift main. JavaScript-only changes go out
+# No GitHub-hosted runner is used (AGENTS.md in AffanShaikhsurab/nightshift): the jobs here run on RunsOn
+# runners in our AWS account (a second RunsOn stack for the nightshift-app organisation), and everything
+# that needs a Mac runs on Codemagic.
+#
+# Every 3 hours (or by hand) it looks at AffanShaikhsurab/nightshift main. JavaScript-only changes go out
 # as an EAS Update the installed app downloads by itself; a change to native code (a new runtime
 # fingerprint) builds a new unsigned .ipa, releases it here and adds it to source.json, which SideStore
-# reads. OTA and build run in one job on one OS with one environment, so their fingerprints agree.
-# That job runs the app's dependency code and has only read access here; a separate job without any
-# app code holds the write token and publishes what it produced.
-# Logs of a public repository are public: never echo secrets or private file contents.
-name: Nightshift iOS
+# reads. OTA and build run in one Codemagic job (the `ios-release` workflow of the app's codemagic.yaml)
+# on one OS with one environment, so their fingerprints agree. That job runs the app's dependency code
+# and holds no write access here; the `ship` job here only starts it and fetches its files, and the
+# `publish` job, which runs no app code, holds the write token.
+# Logs of a public repository are public: never echo secrets or private file contents.name: Nightshift iOS
 on:
   schedule:
-    - cron: "23 * * * *"
+    # Every 3 hours, not hourly: each new commit now costs a Codemagic macOS run for its EAS Update (5 to 8 minutes
+    # of the 500 free a month, estimated; measure the first OTA run and tighten this if there is headroom).
+    - cron: "23 */3 * * *"
   workflow_dispatch:
     inputs:
       ref:
@@ -36,7 +42,7 @@ env:
 jobs:
   check:
     name: New commits?
-    runs-on: ubuntu-latest
+    runs-on: runs-on=${{ github.run_id }}/runner=2cpu-linux-x64
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.head.outputs.sha }}
@@ -88,141 +94,119 @@ jobs:
         run: rm -f "$RUNNER_TEMP/deploy-key"
 
   ship:
-    name: OTA or new .ipa
+    name: OTA or new .ipa (Codemagic)
     needs: check
     if: needs.check.outputs.run == 'true'
-    runs-on: macos-26
+    runs-on: runs-on=${{ github.run_id }}/runner=2cpu-linux-x64
     timeout-minutes: 120
     outputs:
-      mode: ${{ steps.ota.outputs.mode }}
-      build: ${{ steps.app.outputs.build }}
-    # Only the values the fingerprint hashes live here. Each token is given to the step that uses it.
-    # This job runs app dependency code (`vp i`, Metro, Xcode scripts), so it holds no write token.
+      mode: ${{ steps.result.outputs.mode }}
+      build: ${{ steps.result.outputs.build }}
+    # No app code runs here and no deploy key is used: Codemagic reads the private app repository itself.
     env:
       SHA: ${{ needs.check.outputs.sha }}
-      NIGHTSHIFT_EXPO_OWNER: ${{ vars.NIGHTSHIFT_EXPO_OWNER }}
-      NIGHTSHIFT_EAS_PROJECT_ID: ${{ vars.NIGHTSHIFT_EAS_PROJECT_ID }}
-      EXPO_PUBLIC_NIGHTSHIFT_SENTRY_DSN: ${{ vars.EXPO_PUBLIC_NIGHTSHIFT_SENTRY_DSN }}
-      # Nightshift Connect (apps/mobile/nightshift.config.ts).
-      NIGHTSHIFT_RELAY_URL: ${{ vars.NIGHTSHIFT_RELAY_URL }}
-      NIGHTSHIFT_CLERK_PUBLISHABLE_KEY: ${{ vars.NIGHTSHIFT_CLERK_PUBLISHABLE_KEY }}
-      NIGHTSHIFT_CLERK_JWT_TEMPLATE: ${{ vars.NIGHTSHIFT_CLERK_JWT_TEMPLATE }}
+      CODEMAGIC_APP_ID: 6b02ecb6d8094a467b580753
+      CODEMAGIC_API_TOKEN: ${{ secrets.CODEMAGIC_API_TOKEN }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: feed
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-      # Plain git for the same reason as in `check`. The key file is deleted when this step ends, so
-      # `vp i` and the build cannot use it. The build number is the commit count, so the history is
-      # fetched (blobs only for this commit's tree, during the checkout).
-      - name: Check out the app repository
-        id: app
+      # EXPECT_RUNTIME is the runtime of the build phones have installed (newest source.json entry). The
+      # Codemagic job publishes an EAS Update when this commit's runtime equals it, and builds otherwise.
+      - name: Start the Codemagic build
+        id: start
+        # The values the runtime fingerprint hashes (the old macOS job set them from these same variables).
         env:
-          DEPLOY_KEY: ${{ secrets.NIGHTSHIFT_DEPLOY_KEY }}
+          NIGHTSHIFT_EXPO_OWNER: ${{ vars.NIGHTSHIFT_EXPO_OWNER }}
+          NIGHTSHIFT_EAS_PROJECT_ID: ${{ vars.NIGHTSHIFT_EAS_PROJECT_ID }}
+          EXPO_PUBLIC_NIGHTSHIFT_SENTRY_DSN: ${{ vars.EXPO_PUBLIC_NIGHTSHIFT_SENTRY_DSN }}
+          NIGHTSHIFT_RELAY_URL: ${{ vars.NIGHTSHIFT_RELAY_URL }}
+          NIGHTSHIFT_CLERK_PUBLISHABLE_KEY: ${{ vars.NIGHTSHIFT_CLERK_PUBLISHABLE_KEY }}
+          NIGHTSHIFT_CLERK_JWT_TEMPLATE: ${{ vars.NIGHTSHIFT_CLERK_JWT_TEMPLATE }}
         run: |
-          key="$RUNNER_TEMP/deploy-key"
-          trap 'rm -f "$key"' EXIT
-          (umask 077; printf '%s\n' "$DEPLOY_KEY" > "$key")
-          echo "github.com $GH_SSH_HOST_KEY" > "$RUNNER_TEMP/github-known-hosts"
-          export GIT_SSH_COMMAND="ssh -F /dev/null -i '$key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile='$RUNNER_TEMP/github-known-hosts'"
-          git init -q app
-          git -C app remote add origin "git@github.com:$APP_REPOSITORY.git"
-          git -C app config remote.origin.promisor true
-          git -C app config remote.origin.partialclonefilter blob:none
-          git -C app fetch -q --no-tags --filter=blob:none -- origin "$SHA"
-          git -C app checkout -q --detach "$SHA"
-          echo "build=$(git -C app rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
-      - name: No deploy key or token is left behind
+          set -euo pipefail
+          [ -n "$CODEMAGIC_API_TOKEN" ] || { echo "::error::the CODEMAGIC_API_TOKEN secret is not set"; exit 1; }
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "bad commit"; exit 1; }
+          expect="$(jq -r '.apps[0].versions[0].runtimeVersion // ""' feed/source.json 2>/dev/null || true)"
+          body="$(jq -n --arg app "$CODEMAGIC_APP_ID" --arg sha "$SHA" --arg expect "$expect" --arg force "$FORCE_BUILD" '
+            {appId: $app, workflowId: "ios-release", branch: "main", environment: {variables: ({APP_SHA: $sha, EXPECT_RUNTIME: $expect, FORCE_BUILD: $force}
+              + ($ENV | with_entries(select((.key | test("^(NIGHTSHIFT_|EXPO_PUBLIC_NIGHTSHIFT_)")) and .key != "NIGHTSHIFT_DEPLOY_KEY" and .value != ""))))}}')"
+          id="$(curl -fsS -X POST https://api.codemagic.io/builds -H "x-auth-token: $CODEMAGIC_API_TOKEN" \
+            -H 'Content-Type: application/json' -d "$body" | jq -r '.buildId')"
+          [[ "$id" =~ ^[0-9a-f]{24}$ ]] || { echo "::error::Codemagic did not return a build id"; exit 1; }
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "Codemagic build $id (installed runtime ${expect:-none})"
+      - name: Wait for it
+        env:
+          BUILD_ID: ${{ steps.start.outputs.id }}
         run: |
-          rm -f "$RUNNER_TEMP/deploy-key"
-          if [ -e "$RUNNER_TEMP/deploy-key" ]; then echo "deploy key still on disk"; exit 1; fi
-          for repo in app feed; do
-            if git -C "$repo" config --get-regexp '^(core\.sshcommand|http\..*\.extraheader)$'; then
-              echo "credentials persisted in $repo"; exit 1
-            fi
+          set -euo pipefail
+          api="https://codemagic.io/api/v3/builds/$BUILD_ID"
+          for _ in $(seq 1 220); do
+            status="$(curl -fsS -H "x-auth-token: $CODEMAGIC_API_TOKEN" "$api" | jq -r '.data.status')"
+            case "$status" in
+              finished|publishing) break ;;
+              failed|canceled|timeout|skipped|warning) echo "::error::Codemagic build ended as $status"; exit 1 ;;
+            esac
+            sleep 30
           done
-          ssh-add -D 2>/dev/null || true
-      - uses: voidzero-dev/setup-vp@68f39c78aaf39be468cabd2afb09c162574c84af # v1.21.2
-        with:
-          version-file: app/package.json
-          node-version-file: app/package.json
-          run-install: false
-      - name: Install dependencies
-        working-directory: app
-        run: vp i --frozen-lockfile
-      # Resolved on the fresh checkout, the state every later run compares against: `expo prebuild`
-      # in the build step adds an ios/ directory that a later resolve would hash too.
-      - name: Runtime fingerprint of this commit
-        id: runtime
-        working-directory: app
-        run: |
-          runtime="$(bash scripts/fork-mobile-ota.sh --print-runtime)"
-          test -n "$runtime"
-          echo "value=$runtime" >> "$GITHUB_OUTPUT"
-      # EAS Update evaluates the app's config, so EXPO_TOKEN is exposed to app code here by design.
-      - name: JavaScript update, when the installed build can run it
-        id: ota
-        working-directory: app
+          case "$status" in finished|publishing) ;; *) echo "::error::Codemagic build still $status"; exit 1 ;; esac
+          curl -fsS -H "x-auth-token: $CODEMAGIC_API_TOKEN" "$api/actions" \
+            | jq -e '[.data[] | select(.name != "Cleaning up")] | length > 0 and all(.status == "success")' > /dev/null \
+            || { echo "::error::a Codemagic build step did not succeed"; exit 1; }
+      # A build that made an .ipa is `build`; one that published an EAS Update left no .ipa, so it is `ota`.
+      - id: result
+        name: Download the release files (a build)
         env:
-          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          NIGHTSHIFT_UPDATE_MESSAGE: Nightshift ${{ needs.check.outputs.sha }}
-          RUNTIME: ${{ steps.runtime.outputs.value }}
+          BUILD_ID: ${{ steps.start.outputs.id }}
         run: |
-          expect="$(node -e 'const s=require("../feed/source.json");console.log(s.apps[0].versions[0].runtimeVersion??"")' 2>/dev/null || true)"
-          echo "this commit $RUNTIME, installed build ${expect:-none}"
-          if [ -z "$expect" ] || [ "$RUNTIME" != "$expect" ] || [ "$FORCE_BUILD" = "true" ]; then
-            echo "mode=build" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          set +e; bash scripts/fork-mobile-ota.sh --expect-runtime "$expect"; code=$?; set -e
-          if [ "$code" = 0 ]; then echo "mode=ota" >> "$GITHUB_OUTPUT"
-          elif [ "$code" = 3 ]; then echo "mode=build" >> "$GITHUB_OUTPUT"
-          else exit "$code"; fi
-      - name: Build the unsigned .ipa
-        if: steps.ota.outputs.mode == 'build'
-        working-directory: app
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          RUNTIME: ${{ steps.runtime.outputs.value }}
-        run: |
-          OUT_DIR="$RUNNER_TEMP/ios" bash scripts/fork-ios-build.sh
-          # The next run compares its fresh-checkout runtime with this build's embedded one. If they
-          # differ, no OTA would ever reach this build and every run would rebuild: stop instead.
-          embedded="$(cat "$RUNNER_TEMP/ios/Nightshift-ios.fingerprint")"
-          echo "embedded $embedded, fresh checkout $RUNTIME"
-          test "$embedded" = "$RUNTIME"
-      # source.json is written here, beside the other app code, so the publish job runs none.
-      - name: Prepare the release
-        if: steps.ota.outputs.mode == 'build'
-        env:
-          BUILD: ${{ steps.app.outputs.build }}
-        run: |
+          set -euo pipefail
+          api="https://codemagic.io/api/v3/builds/$BUILD_ID"
           out="$RUNNER_TEMP/release"
           mkdir -p "$out"
-          asset="Nightshift-$BUILD.ipa"
-          cp "$RUNNER_TEMP/ios/Nightshift-unsigned.ipa" "$out/$asset"
-          cp "$RUNNER_TEMP/ios/Nightshift-ios.fingerprint" "$out/"
-          # Notes stay generic (version and date): this repository is public, the app's is not.
-          node app/scripts/fork-sidestore-source.ts --require-updates \
-            --ipa "$out/$asset" \
-            --download-url "https://github.com/$GITHUB_REPOSITORY/releases/download/ios-$BUILD/$asset" \
-            --source feed/source.json --out "$out/source.json" --commit "$SHA"
+          curl -fsS -H "x-auth-token: $CODEMAGIC_API_TOKEN" "$api" \
+            | jq -r --arg app "$CODEMAGIC_APP_ID" '.data | select(.app_id == $app and .workflow.id == "ios-release") | .artifacts[] | [.name, .short_lived_download_url] | @tsv' \
+            > "$RUNNER_TEMP/artifacts.tsv"
+          ipa=""; bundle=""
+          while IFS=$'\t' read -r name url; do
+            case "$name" in
+              Nightshift-*.ipa)
+                [[ "$name" =~ ^Nightshift-[0-9]+\.ipa$ ]] || { echo "bad .ipa name"; exit 1; }
+                [ -z "$ipa" ] || { echo "two .ipa files"; exit 1; }
+                ipa="$name"; curl -fsS -o "$out/$name" "$url" ;;
+              *_artifacts.zip)
+                [ -z "$bundle" ] || { echo "two bundles"; exit 1; }
+                bundle="$RUNNER_TEMP/bundle.zip"; curl -fsS -o "$bundle" "$url" ;;
+              mode) ;;
+              *) echo "unexpected artifact: $name"; exit 1 ;;
+            esac
+          done < "$RUNNER_TEMP/artifacts.tsv"
+          if [ -z "$ipa" ]; then
+            echo "mode=ota" >> "$GITHUB_OUTPUT"; echo "JavaScript update only; no .ipa"; exit 0
+          fi
+          [ -n "$bundle" ] || { echo "the bundle is missing"; exit 1; }
+          for name in Nightshift-ios.commit Nightshift-ios.fingerprint source.json; do
+            unzip -p "$bundle" "build/release/$name" > "$out/$name"
+            test -s "$out/$name" || { echo "empty $name in the bundle"; exit 1; }
+          done
+          [ "$(cat "$out/Nightshift-ios.commit")" = "$SHA" ] || { echo "the build is not of $SHA"; exit 1; }
+          build_number="${ipa#Nightshift-}"; build_number="${build_number%.ipa}"
+          echo "mode=build" >> "$GITHUB_OUTPUT"
+          echo "build=$build_number" >> "$GITHUB_OUTPUT"
+          echo "build $build_number of $SHA"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.ota.outputs.mode == 'build'
+        if: steps.result.outputs.mode == 'build'
         with:
           name: release
           path: ${{ runner.temp }}/release/
           if-no-files-found: error
           retention-days: 7
-      - name: Remove the deploy key
-        if: always()
-        run: rm -f "$RUNNER_TEMP/deploy-key"
-
   publish:
     name: Release and record
     needs: [check, ship]
-    runs-on: ubuntu-latest
+    runs-on: runs-on=${{ github.run_id }}/runner=2cpu-linux-x64
     timeout-minutes: 15
     permissions:
       contents: write

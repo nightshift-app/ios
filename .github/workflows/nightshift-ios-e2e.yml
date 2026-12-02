@@ -1,14 +1,11 @@
-# The phone-first cloud path on an iOS Simulator, run from this PUBLIC repository, where
-# GitHub-hosted macOS runners cost nothing. The app repository is private, so the run checks it out
-# with the same read-only deploy key the ship workflow uses.
+# The phone-first cloud path on an iOS Simulator, driven by Maestro. Copy this file to
+# .github/workflows/nightshift-ios-e2e.yml in the PUBLIC repository nightshift-app/ios.
 #
-# It builds the development variant for the simulator (ad-hoc signed: an unsigned simulator app
-# carries no entitlements, so expo-secure-store cannot reach the keychain and the wake token would
-# never persist), then drives it with Maestro. A wake link may name a loopback control endpoint, so
-# the run needs no AWS account and no real box.
-#
-# Logs of a public repository are public: never echo secrets or private file contents. The app log
-# is uploaded as an artifact, not printed.
+# No GitHub-hosted runner is used (AGENTS.md in AffanShaikhsurab/nightshift). The simulator and Maestro run on
+# Codemagic, in the `ios-e2e` workflow of the app repository's codemagic.yaml, which reads the private app
+# repository itself (no deploy key). This job runs on a RunsOn runner: it starts that build, waits, and
+# publishes its results as an artifact and a step summary. Logs of a public repository are public: the
+# Codemagic build log is private, and nothing here prints secrets or private file contents.
 name: Nightshift iOS E2E
 on:
   workflow_dispatch:
@@ -22,131 +19,74 @@ concurrency:
   group: nightshift-ios-e2e
   cancel-in-progress: false
 env:
-  APP_REPOSITORY: AffanShaikhsurab/nightshift
   APP_REF: ${{ inputs.ref || 'main' }}
-  # https://api.github.com/meta ssh_keys; pinned so the deploy key only ever talks to GitHub.
-  GITHUB_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+  CODEMAGIC_APP_ID: 6b02ecb6d8094a467b580753
 jobs:
   e2e:
-    name: Simulator E2E
-    runs-on: macos-26
-    timeout-minutes: 120
+    name: Simulator E2E (Codemagic)
+    runs-on: runs-on=${{ github.run_id }}/runner=2cpu-linux-x64
+    timeout-minutes: 150
     env:
-      # The development variant: bundle id com.t3tools.t3code.dev, no personal-team stripping, so
-      # the keychain and the dev deep links behave as they do on a developer's simulator.
-      APP_VARIANT: development
-      EXPO_NO_GIT_STATUS: "1"
-      EXPO_NO_TELEMETRY: "1"
-      CI: "1"
-      NODE_OPTIONS: --max-old-space-size=4096
-      # Nightshift Connect, so Settings > Connections shows the T3 Connect Account row. All three
-      # are public values (a publishable key and a relay URL); the build bakes them into the app.
-      T3CODE_CLERK_PUBLISHABLE_KEY: ${{ vars.NIGHTSHIFT_CLERK_PUBLISHABLE_KEY }}
-      T3CODE_CLERK_JWT_TEMPLATE: ${{ vars.NIGHTSHIFT_CLERK_JWT_TEMPLATE }}
-      T3CODE_RELAY_URL: ${{ vars.NIGHTSHIFT_RELAY_URL }}
-      # A loopback stand-in for the fleet API and GitHub (scripts/ios-e2e-new-task-standin.mjs); development builds only.
-      T3CODE_E2E_STANDIN_PORT: "18765"
+      CODEMAGIC_API_TOKEN: ${{ secrets.CODEMAGIC_API_TOKEN }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          path: feed
-          persist-credentials: false
-      # Plain git instead of actions/checkout: its credential cleanup runs `git submodule foreach`,
-      # which fails on the app repository's .repos/ gitlinks that have no .gitmodules entry.
-      - name: Check out the app repository
+      - name: Start the Codemagic build
+        id: start
         env:
-          DEPLOY_KEY: ${{ secrets.NIGHTSHIFT_DEPLOY_KEY }}
-        run: |
-          key="$RUNNER_TEMP/deploy-key"
-          trap 'rm -f "$key"' EXIT
-          (umask 077; printf '%s\n' "$DEPLOY_KEY" > "$key")
-          echo "github.com $GITHUB_HOST_KEY" > "$RUNNER_TEMP/github-known-hosts"
-          export GIT_SSH_COMMAND="ssh -i '$key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$RUNNER_TEMP/github-known-hosts'"
-          git init -q app
-          git -C app remote add origin "git@github.com:$APP_REPOSITORY.git"
-          git -C app config remote.origin.promisor true
-          git -C app config remote.origin.partialclonefilter blob:none
-          git -C app fetch -q --no-tags --filter=blob:none origin "$APP_REF"
-          git -C app checkout -q --detach FETCH_HEAD
-          echo "head $(git -C app rev-parse HEAD)"
-      - name: No deploy key or token is left behind
-        run: |
-          if [ -e "$RUNNER_TEMP/deploy-key" ]; then echo "deploy key file left behind"; exit 1; fi
-          for repo in app feed; do
-            if git -C "$repo" config --get-regexp '^(core\.sshcommand|http\..*\.extraheader)$'; then
-              echo "credentials persisted in $repo"; exit 1
-            fi
-          done
-          ssh-add -D 2>/dev/null || true
-      - uses: voidzero-dev/setup-vp@68f39c78aaf39be468cabd2afb09c162574c84af # v1.21.2
-        with:
-          version-file: app/package.json
-          node-version-file: app/package.json
-          run-install: false
-      - name: Install dependencies
-        working-directory: app
-        run: vp i --frozen-lockfile
-      - name: Install Maestro
-        run: |
-          if ! command -v java >/dev/null 2>&1; then
-            export JAVA_HOME="${JAVA_HOME_21_X64:-$(/usr/libexec/java_home -v 21)}"
-            export PATH="$JAVA_HOME/bin:$PATH"
-            echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
-          fi
-          java -version 2>&1 | head -3
-          curl -fsSL "https://get.maestro.mobile.dev" | bash
-          echo "$HOME/.maestro/bin" >> "$GITHUB_PATH"
-          "$HOME/.maestro/bin/maestro" --version
-      - name: Prebuild the iOS project
-        working-directory: app
-        run: |
-          date -u +"prebuild start %H:%M:%S"
-          (cd apps/mobile && vp exec expo prebuild --clean --platform ios)
-          date -u +"prebuild done %H:%M:%S"
-      - name: Build for the simulator
-        working-directory: app
+          NIGHTSHIFT_CLERK_PUBLISHABLE_KEY: ${{ vars.NIGHTSHIFT_CLERK_PUBLISHABLE_KEY }}
+          NIGHTSHIFT_CLERK_JWT_TEMPLATE: ${{ vars.NIGHTSHIFT_CLERK_JWT_TEMPLATE }}
+          NIGHTSHIFT_RELAY_URL: ${{ vars.NIGHTSHIFT_RELAY_URL }}
         run: |
           set -euo pipefail
-          date -u +"build start %H:%M:%S"
-          cd apps/mobile/ios
-          WORKSPACE="$(ls -d ./*.xcworkspace | head -n 1)"
-          SCHEME="$(basename "$WORKSPACE" .xcworkspace)"
-          DEVICE=$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          devices = json.load(sys.stdin)["devices"]
-          for runtime in sorted(devices, reverse=True):
-              for device in devices[runtime]:
-                  if device["name"].startswith("iPhone") and device.get("isAvailable"):
-                      print(device["name"])
-                      raise SystemExit(0)
-          raise SystemExit("no iPhone simulator")
-          ')
-          echo "scheme=$SCHEME device=$DEVICE"
-          # Ad-hoc signed on purpose: an unsigned simulator app carries no entitlements, so
-          # expo-secure-store cannot reach the keychain and the wake token never persists.
-          xcodebuild -workspace "$WORKSPACE" -scheme "$SCHEME" -configuration Release \
-            -destination "platform=iOS Simulator,name=$DEVICE" \
-            -derivedDataPath "$GITHUB_WORKSPACE/app/build/ios-sim" \
-            ONLY_ACTIVE_ARCH=YES ARCHS=arm64 \
-            CODE_SIGN_IDENTITY="-" CODE_SIGNING_ALLOWED=YES \
-            -showBuildTimingSummary -quiet build 2>&1 | tail -n 80
-          date -u +"build done %H:%M:%S"
-      - name: Run the flows
-        working-directory: app
-        run: bash scripts/ios-e2e-cloud.sh
+          [ -n "$CODEMAGIC_API_TOKEN" ] || { echo "::error::the CODEMAGIC_API_TOKEN secret is not set"; exit 1; }
+          [[ "$APP_REF" =~ ^[A-Za-z0-9._/-]{1,200}$ ]] || { echo "bad ref"; exit 1; }
+          body="$(jq -n --arg app "$CODEMAGIC_APP_ID" --arg ref "$APP_REF" '
+            {appId: $app, workflowId: "ios-e2e", branch: "main", environment: {variables: ({APP_REF: $ref}
+              + ($ENV | with_entries(select((.key | startswith("NIGHTSHIFT_")) and .value != ""))))}}')"
+          id="$(curl -fsS -X POST https://api.codemagic.io/builds -H "x-auth-token: $CODEMAGIC_API_TOKEN" \
+            -H 'Content-Type: application/json' -d "$body" | jq -r '.buildId')"
+          [[ "$id" =~ ^[0-9a-f]{24}$ ]] || { echo "::error::Codemagic did not return a build id"; exit 1; }
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "Codemagic build $id of $APP_REF"
+      - name: Wait for it and download the results
+        id: wait
+        env:
+          BUILD_ID: ${{ steps.start.outputs.id }}
+        run: |
+          set -uo pipefail
+          api="https://codemagic.io/api/v3/builds/$BUILD_ID"
+          status=""
+          for _ in $(seq 1 280); do
+            status="$(curl -fsS -H "x-auth-token: $CODEMAGIC_API_TOKEN" "$api" | jq -r '.data.status')"
+            case "$status" in finished|publishing|failed|canceled|timeout|skipped|warning) break ;; esac
+            sleep 30
+          done
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          mkdir -p results
+          curl -fsS -H "x-auth-token: $CODEMAGIC_API_TOKEN" "$api" \
+            | jq -r '.data.artifacts[]? | [.name, .short_lived_download_url] | @tsv' > artifacts.tsv
+          while IFS=$'\t' read -r name url; do
+            case "$name" in
+              */*|..*|"") echo "bad artifact name"; continue ;;
+              *.zip) curl -fsS -o "results/$name" "$url" && unzip -q -o "results/$name" -d results/unzipped || true ;;
+              *) curl -fsS -o "results/$name" "$url" || true ;;
+            esac
+          done < artifacts.tsv
+          ls -R results | head -50
       - name: Summary
         if: always()
-        working-directory: app
+        env:
+          STATUS: ${{ steps.wait.outputs.status }}
         run: |
+          tsv="$(find results -name results.tsv -print -quit 2>/dev/null)"
           {
-            echo "### Nightshift iOS E2E"
+            echo "### Nightshift iOS E2E (Codemagic build ${{ steps.start.outputs.id }}, $STATUS)"
             echo ""
             echo "| step | exit |"
             echo "| --- | --- |"
-            if [ -f artifacts/ios-e2e/results.tsv ]; then
+            if [ -n "$tsv" ] && [ -f "$tsv" ]; then
               while IFS=$'\t' read -r name rc _t0 _t1; do
                 echo "| $name | $([ "$rc" = 0 ] && echo pass || echo "fail ($rc)") |"
-              done < artifacts/ios-e2e/results.tsv
+              done < "$tsv"
             else
               echo "| (no results) | fail |"
             fi
@@ -155,6 +95,10 @@ jobs:
         if: always()
         with:
           name: ios-e2e
-          path: app/artifacts/ios-e2e
+          path: results
           if-no-files-found: warn
           retention-days: 14
+      - name: Fail unless the build finished
+        env:
+          STATUS: ${{ steps.wait.outputs.status }}
+        run: case "$STATUS" in finished|publishing) ;; *) echo "::error::Codemagic build ended as '$STATUS'"; exit 1 ;; esac
