@@ -44,6 +44,8 @@ jobs:
       T3CODE_CLERK_PUBLISHABLE_KEY: ${{ vars.NIGHTSHIFT_CLERK_PUBLISHABLE_KEY }}
       T3CODE_CLERK_JWT_TEMPLATE: ${{ vars.NIGHTSHIFT_CLERK_JWT_TEMPLATE }}
       T3CODE_RELAY_URL: ${{ vars.NIGHTSHIFT_RELAY_URL }}
+      # A loopback stand-in for the fleet API and GitHub (scripts/ios-e2e-new-task-standin.mjs); development builds only.
+      T3CODE_E2E_STANDIN_PORT: "18765"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
