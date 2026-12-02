@@ -54,15 +54,25 @@ jobs:
             || { echo "not a finished ios-release build of the Nightshift app"; exit 1; }
           echo "$build" | jq -r '.data.artifacts[] | [.name, .short_lived_download_url] | @tsv' > "$RUNNER_TEMP/artifacts.tsv"
           ipa=""
+          bundle=""
+          # Codemagic hands the small files over as one zip next to the .ipa.
           while IFS=$'\t' read -r name url; do
             case "$name" in
-              Nightshift-*.ipa) [[ "$name" =~ ^Nightshift-[0-9]+\.ipa$ ]] || { echo "bad .ipa name"; exit 1; }; ipa="$name" ;;
-              Nightshift-ios.fingerprint | Nightshift-ios.commit | source.json) ;;
+              Nightshift-*.ipa)
+                [[ "$name" =~ ^Nightshift-[0-9]+\.ipa$ ]] || { echo "bad .ipa name"; exit 1; }
+                [ -z "$ipa" ] || { echo "two .ipa files"; exit 1; }
+                ipa="$name"; curl -fsS -o "$out/$name" "$url" ;;
+              *_artifacts.zip)
+                [ -z "$bundle" ] || { echo "two bundles"; exit 1; }
+                bundle="$RUNNER_TEMP/bundle.zip"; curl -fsS -o "$bundle" "$url" ;;
               *) echo "unexpected artifact: $name"; exit 1 ;;
             esac
-            curl -fsS -o "$out/$name" "$url"
           done < "$RUNNER_TEMP/artifacts.tsv"
-          [ -n "$ipa" ] || { echo "no .ipa among the artifacts"; exit 1; }
+          [ -n "$ipa" ] && [ -n "$bundle" ] || { echo "the .ipa or the bundle is missing"; exit 1; }
+          for name in Nightshift-ios.commit Nightshift-ios.fingerprint source.json; do
+            unzip -p "$bundle" "build/release/$name" > "$out/$name"
+            test -s "$out/$name" || { echo "empty $name in the bundle"; exit 1; }
+          done
           build_number="${ipa#Nightshift-}"; build_number="${build_number%.ipa}"
           sha="$(cat "$out/Nightshift-ios.commit")"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "bad commit file"; exit 1; }
