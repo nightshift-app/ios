@@ -65,10 +65,10 @@ jobs:
               Nightshift-*.ipa)
                 [[ "$name" =~ ^Nightshift-[0-9]+\.ipa$ ]] || { echo "bad .ipa name"; exit 1; }
                 [ -z "$ipa" ] || { echo "two .ipa files"; exit 1; }
-                ipa="$name"; curl -fsS -o "$out/$name" "$url" ;;
+                ipa="$name"; curl -fsSL -o "$out/$name" "$url" ;;
               *_artifacts.zip)
                 [ -z "$bundle" ] || { echo "two bundles"; exit 1; }
-                bundle="$RUNNER_TEMP/bundle.zip"; curl -fsS -o "$bundle" "$url" ;;
+                bundle="$RUNNER_TEMP/bundle.zip"; curl -fsSL -o "$bundle" "$url" ;;
               *) echo "unexpected artifact: $name"; exit 1 ;;
             esac
           done < "$RUNNER_TEMP/artifacts.tsv"

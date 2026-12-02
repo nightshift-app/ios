@@ -67,8 +67,8 @@ jobs:
           while IFS=$'\t' read -r name url; do
             case "$name" in
               */*|..*|"") echo "bad artifact name"; continue ;;
-              *.zip) curl -fsS -o "results/$name" "$url" && unzip -q -o "results/$name" -d results/unzipped || true ;;
-              *) curl -fsS -o "results/$name" "$url" || true ;;
+              *.zip) curl -fsSL -o "results/$name" "$url" && unzip -q -o "results/$name" -d results/unzipped || true ;;
+              *) curl -fsSL -o "results/$name" "$url" || true ;;
             esac
           done < artifacts.tsv
           ls -R results | head -50
