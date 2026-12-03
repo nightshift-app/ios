@@ -1,0 +1,315 @@
+# By-hand build of the unsigned .ipa on GitHub's free standard macOS runner. GitHub-hosted runners cost
+# nothing only because this repository is public: this is the founder's exception to the
+# no-GitHub-hosted-runner rule, used while Codemagic's free minutes are used up. Logs of a public
+# repository are public: never echo secrets or private file contents.
+#
+# It looks at AffanShaikhsurab/nightshift at the ref given, builds a new unsigned .ipa, releases it here
+# and adds it to source.json, which SideStore reads. The build runs the app's dependency code and has
+# only read access here; a separate job without any app code holds the write token and publishes what
+# it produced.
+name: Nightshift iOS (GitHub macOS build)
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or full commit SHA of the app repository
+        default: main
+permissions:
+  contents: read
+concurrency:
+  group: nightshift-ios
+  cancel-in-progress: false
+env:
+  APP_REPOSITORY: AffanShaikhsurab/nightshift
+  APP_REF: ${{ inputs.ref || 'main' }}
+  FORCE_BUILD: true
+  # https://api.github.com/meta ssh_keys; pinned so the deploy key only ever talks to GitHub.
+  GH_SSH_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+jobs:
+  check:
+    name: New commits?
+    runs-on: runs-on=${{ github.run_id }}/runner=2cpu-linux-x64
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.head.outputs.sha }}
+      run: ${{ steps.head.outputs.run }}
+    steps:
+      # These are part of the runtime fingerprint; a build without them would ship an app without
+      # updates or Connect, and fixing that later needs a new build.
+      - name: Builder settings are present
+        env:
+          NIGHTSHIFT_EXPO_OWNER: ${{ vars.NIGHTSHIFT_EXPO_OWNER }}
+          NIGHTSHIFT_EAS_PROJECT_ID: ${{ vars.NIGHTSHIFT_EAS_PROJECT_ID }}
+          NIGHTSHIFT_RELAY_URL: ${{ vars.NIGHTSHIFT_RELAY_URL }}
+          NIGHTSHIFT_CLERK_PUBLISHABLE_KEY: ${{ vars.NIGHTSHIFT_CLERK_PUBLISHABLE_KEY }}
+          NIGHTSHIFT_CLERK_JWT_TEMPLATE: ${{ vars.NIGHTSHIFT_CLERK_JWT_TEMPLATE }}
+        run: |
+          missing=""
+          for name in NIGHTSHIFT_EXPO_OWNER NIGHTSHIFT_EAS_PROJECT_ID NIGHTSHIFT_RELAY_URL \
+            NIGHTSHIFT_CLERK_PUBLISHABLE_KEY NIGHTSHIFT_CLERK_JWT_TEMPLATE; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then echo "::error::missing repository variables:$missing"; exit 1; fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: feed
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      # Plain git instead of actions/checkout: its credential cleanup runs `git submodule foreach`,
+      # which fails on the app repository's .repos/ gitlinks that have no .gitmodules entry.
+      - id: head
+        env:
+          DEPLOY_KEY: ${{ secrets.NIGHTSHIFT_DEPLOY_KEY }}
+        run: |
+          key="$RUNNER_TEMP/deploy-key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$DEPLOY_KEY" > "$key")
+          echo "github.com $GH_SSH_HOST_KEY" > "$RUNNER_TEMP/github-known-hosts"
+          export GIT_SSH_COMMAND="ssh -F /dev/null -i '$key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile='$RUNNER_TEMP/github-known-hosts'"
+          git init -q app
+          git -C app fetch -q --no-tags --depth=1 --filter=tree:0 -- "git@github.com:$APP_REPOSITORY.git" "$APP_REF"
+          sha="$(git -C app rev-parse FETCH_HEAD)"
+          last="$(cat feed/last-sha 2>/dev/null || true)"
+          run=true
+          if [ "$sha" = "$last" ] && [ "$FORCE_BUILD" != "true" ]; then run=false; fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "head $sha, last shipped ${last:-none}, run $run"
+      - name: Remove the deploy key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/deploy-key"
+
+  ship:
+    name: New .ipa (GitHub macOS)
+    needs: check
+    if: needs.check.outputs.run == 'true'
+    runs-on: macos-26
+    timeout-minutes: 120
+    outputs:
+      mode: ${{ steps.ota.outputs.mode }}
+      build: ${{ steps.app.outputs.build }}
+    # Only the values the fingerprint hashes live here. Each token is given to the step that uses it.
+    # This job runs app dependency code (`vp i`, Metro, Xcode scripts), so it holds no write token.
+    env:
+      SHA: ${{ needs.check.outputs.sha }}
+      NIGHTSHIFT_EXPO_OWNER: ${{ vars.NIGHTSHIFT_EXPO_OWNER }}
+      NIGHTSHIFT_EAS_PROJECT_ID: ${{ vars.NIGHTSHIFT_EAS_PROJECT_ID }}
+      EXPO_PUBLIC_NIGHTSHIFT_SENTRY_DSN: ${{ vars.EXPO_PUBLIC_NIGHTSHIFT_SENTRY_DSN }}
+      # Nightshift Connect (apps/mobile/nightshift.config.ts).
+      NIGHTSHIFT_RELAY_URL: ${{ vars.NIGHTSHIFT_RELAY_URL }}
+      NIGHTSHIFT_CLERK_PUBLISHABLE_KEY: ${{ vars.NIGHTSHIFT_CLERK_PUBLISHABLE_KEY }}
+      NIGHTSHIFT_CLERK_JWT_TEMPLATE: ${{ vars.NIGHTSHIFT_CLERK_JWT_TEMPLATE }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: feed
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      # Plain git for the same reason as in `check`. The key file is deleted when this step ends, so
+      # `vp i` and the build cannot use it. The build number is the commit count, so the history is
+      # fetched (blobs only for this commit's tree, during the checkout).
+      - name: Check out the app repository
+        id: app
+        env:
+          DEPLOY_KEY: ${{ secrets.NIGHTSHIFT_DEPLOY_KEY }}
+        run: |
+          key="$RUNNER_TEMP/deploy-key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$DEPLOY_KEY" > "$key")
+          echo "github.com $GH_SSH_HOST_KEY" > "$RUNNER_TEMP/github-known-hosts"
+          export GIT_SSH_COMMAND="ssh -F /dev/null -i '$key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile='$RUNNER_TEMP/github-known-hosts'"
+          git init -q app
+          git -C app remote add origin "git@github.com:$APP_REPOSITORY.git"
+          git -C app config remote.origin.promisor true
+          git -C app config remote.origin.partialclonefilter blob:none
+          git -C app fetch -q --no-tags --filter=blob:none -- origin "$SHA"
+          git -C app checkout -q --detach "$SHA"
+          echo "build=$(git -C app rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
+      - name: No deploy key or token is left behind
+        run: |
+          rm -f "$RUNNER_TEMP/deploy-key"
+          if [ -e "$RUNNER_TEMP/deploy-key" ]; then echo "deploy key still on disk"; exit 1; fi
+          for repo in app feed; do
+            if git -C "$repo" config --get-regexp '^(core\.sshcommand|http\..*\.extraheader)$'; then
+              echo "credentials persisted in $repo"; exit 1
+            fi
+          done
+          ssh-add -D 2>/dev/null || true
+      - uses: voidzero-dev/setup-vp@68f39c78aaf39be468cabd2afb09c162574c84af # v1.21.2
+        with:
+          version-file: app/package.json
+          node-version-file: app/package.json
+          run-install: false
+      - name: Install dependencies
+        working-directory: app
+        run: vp i --frozen-lockfile
+      # Resolved on the fresh checkout, the state every later run compares against: `expo prebuild`
+      # in the build step adds an ios/ directory that a later resolve would hash too.
+      - name: Runtime fingerprint of this commit
+        id: runtime
+        working-directory: app
+        run: |
+          runtime="$(bash scripts/fork-mobile-ota.sh --print-runtime)"
+          test -n "$runtime"
+          echo "value=$runtime" >> "$GITHUB_OUTPUT"
+      # This workflow only builds; the Codemagic pipeline owns the OTA path.
+      - name: Build mode
+        id: ota
+        run: echo "mode=build" >> "$GITHUB_OUTPUT"
+      - name: Xcode version
+        run: xcodebuild -version
+      - name: Build the unsigned .ipa
+        if: steps.ota.outputs.mode == 'build'
+        working-directory: app
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          RUNTIME: ${{ steps.runtime.outputs.value }}
+        run: |
+          OUT_DIR="$RUNNER_TEMP/ios" bash scripts/fork-ios-build.sh
+          # The next run compares its fresh-checkout runtime with this build's embedded one. If they
+          # differ, no OTA would ever reach this build and every run would rebuild: stop instead.
+          embedded="$(cat "$RUNNER_TEMP/ios/Nightshift-ios.fingerprint")"
+          echo "embedded $embedded, fresh checkout $RUNTIME"
+          test "$embedded" = "$RUNTIME"
+      # source.json is written here, beside the other app code, so the publish job runs none.
+      - name: Prepare the release
+        if: steps.ota.outputs.mode == 'build'
+        env:
+          BUILD: ${{ steps.app.outputs.build }}
+        run: |
+          out="$RUNNER_TEMP/release"
+          mkdir -p "$out"
+          asset="Nightshift-$BUILD.ipa"
+          cp "$RUNNER_TEMP/ios/Nightshift-unsigned.ipa" "$out/$asset"
+          cp "$RUNNER_TEMP/ios/Nightshift-ios.fingerprint" "$out/"
+          # Notes stay generic (version and date): this repository is public, the app's is not.
+          node app/scripts/fork-sidestore-source.ts --require-updates \
+            --ipa "$out/$asset" \
+            --download-url "https://github.com/$GITHUB_REPOSITORY/releases/download/ios-$BUILD/$asset" \
+            --source feed/source.json --out "$out/source.json" --commit "$SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.ota.outputs.mode == 'build'
+        with:
+          name: release
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove the deploy key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/deploy-key"
+
+  publish:
+    name: Release and record
+    needs: [check, ship]
+    runs-on: runs-on=${{ github.run_id }}/runner=2cpu-linux-x64
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    # No app code runs here: only gh, jq and git on this repository's files and the ship artifact.
+    env:
+      SHA: ${{ needs.check.outputs.sha }}
+      MODE: ${{ needs.ship.outputs.mode }}
+      BUILD: ${{ needs.ship.outputs.build }}
+      BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Ship outputs are well formed
+        run: |
+          case "$MODE" in ota|build) ;; *) echo "unexpected mode '$MODE'"; exit 1 ;; esac
+          if [ "$MODE" = build ]; then case "$BUILD" in ''|*[!0-9]*) echo "bad build number"; exit 1 ;; esac; fi
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "bad commit"; exit 1; }
+          [ -n "$BRANCH" ] || { echo "no default branch"; exit 1; }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: feed
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.ship.outputs.mode == 'build'
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+      # The artifact comes from a job that ran app dependency code. Only the newest entry's checked
+      # fields are taken from it; every other part of source.json comes from this repository.
+      - name: Release it and update source.json
+        if: needs.ship.outputs.mode == 'build'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          out="$RUNNER_TEMP/release"
+          tag="ios-$BUILD"
+          asset="Nightshift-$BUILD.ipa"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$asset"
+          { [ -d "$out" ] && [ ! -L "$out" ]; } || { echo "artifact directory missing"; exit 1; }
+          if [ -n "$(find "$out" -mindepth 1 ! -type f -print -quit)" ]; then
+            echo "artifact holds a symlink or directory"; exit 1
+          fi
+          for name in "$asset" Nightshift-ios.fingerprint source.json; do test -f "$out/$name"; done
+          runtime="$(cat "$out/Nightshift-ios.fingerprint")"
+          [[ "$runtime" =~ ^[0-9a-f]{40}$ ]] || { echo "bad fingerprint file"; exit 1; }
+          hash="$(sha256sum "$out/$asset" | cut -d' ' -f1)"
+          size="$(stat -c %s "$out/$asset")"
+          trusted=feed/source.json
+          first=false
+          if [ ! -e "$trusted" ]; then echo "first release: no source.json yet"; first=true; trusted=/dev/null; fi
+          jq -n --argjson first "$first" --slurpfile trusted "$trusted" --slurpfile artifact "$out/source.json" \
+            --arg version "0.4.$BUILD" --arg build "$BUILD" --arg runtime "$runtime" \
+            --arg url "$url" --arg hash "$hash" --argjson size "$size" --arg sha "$SHA" \
+            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg day "$(date -u +%Y-%m-%d)" \
+            --arg sourceURL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$BRANCH/source.json" '
+            def text: type == "string" and length > 0 and length < 2000 and (test("[[:cntrl:]]") | not);
+            def check(ok; what): if ok then . else error("artifact source.json: bad \(what)") end;
+            ($artifact | check(length == 1; "document") | .[0]) as $doc
+            | ($doc | check(type == "object" and (.apps | type) == "array"; "document")
+              | .apps[0] | check(type == "object" and (.versions | type) == "array"; "app")) as $app
+            | ($app.versions[0] | check(type == "object"; "entry")
+              | check(.version == $version; "version")
+              | check((.buildVersion | tostring) == $build; "buildVersion")
+              | check(.runtimeVersion == $runtime and ($runtime | test("^[0-9a-f]{40}$")); "runtimeVersion")
+              | check(.minOSVersion == null or (.minOSVersion | text and test("^[0-9]+(\\.[0-9]+){0,2}$")); "minOSVersion")
+              ) as $v
+            # The .ipa decides its permissions; SideStore refuses one that differs from the entry.
+            | ($app.appPermissions | check(type == "object"
+                and (.entitlements | type == "array" and length <= 64 and all(.[]; text and test("^[A-Za-z0-9._:*-]{1,200}$")))
+                and (.privacy | type == "object" and length <= 64 and all(to_entries[]; (.key | text and test("^NS[A-Za-z]+UsageDescription$")) and (.value | text)));
+                "appPermissions")) as $permissions
+            | {version: $version, buildVersion: $build, date: $date,
+               localizedDescription: "Nightshift \($version), built \($day)",
+               downloadURL: $url, size: $size, sha256: $hash}
+              + (if $v.minOSVersion then {minOSVersion: $v.minOSVersion} else {} end)
+              + {runtimeVersion: $runtime, commit: $sha}
+            | . as $entry
+            | if ($first | not) then
+                $trusted | check(length == 1; "trusted source.json") | .[0]
+                | check($app.bundleIdentifier == .apps[0].bundleIdentifier; "bundleIdentifier")
+                | .apps[0].appPermissions = $permissions
+                | .apps[0].versions = ([$entry] + [.apps[0].versions[] | select((.buildVersion | tostring) != $build)])[0:10]
+              else
+                # First release: the app header is taken from the artifact, only plain text fields.
+                {name: "Nightshift", identifier: "app.nightshift.source", sourceURL: $sourceURL,
+                 website: $doc.website, iconURL: $doc.iconURL,
+                 apps: [($app | {name, bundleIdentifier, developerName, subtitle, localizedDescription,
+                   iconURL, tintColor, category}
+                   | check(all(.[]; text); "app header")
+                   | . + {versions: [$entry], appPermissions: $permissions})],
+                 news: []}
+                | check(all(.website, .iconURL, .apps[0].iconURL; text and test("^https://[^\\s]+$"));
+                  "source header")
+              end' > "$RUNNER_TEMP/source.json"
+          gh release create "$tag" "$out/$asset" "$out/Nightshift-ios.fingerprint" \
+            --repo "$GITHUB_REPOSITORY" --title "Nightshift iOS build $BUILD" \
+            --notes "Nightshift 0.4.$BUILD, built $(date -u +%Y-%m-%d) on GitHub's free macOS runner from commit $SHA. Install through the SideStore source."
+          mv "$RUNNER_TEMP/source.json" feed/source.json
+      - name: Record what shipped
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$SHA" > feed/last-sha
+          cd feed
+          git config user.name "nightshift-ios[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add last-sha
+          if [ -f source.json ]; then git add source.json; fi
+          if git diff --cached --quiet; then echo "nothing new to record"; exit 0; fi
+          git commit -m "ship $SHA ($MODE)"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin "HEAD:refs/heads/$BRANCH"
