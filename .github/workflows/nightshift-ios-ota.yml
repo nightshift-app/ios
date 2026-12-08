@@ -1,0 +1,88 @@
+# Publishes the app's JavaScript to EAS Update (channel `nightshift`) so an installed
+# .ipa picks up JS-only fixes without a new side-load. Runs on macOS because the
+# runtime fingerprint hashes the iOS native project and differs across OSes.
+#
+# This repository is public: logs are public. Never echo secrets.
+name: Nightshift iOS OTA
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or full commit SHA of the app repository
+        default: main
+      expect_runtime:
+        description: Runtime fingerprint of the installed .ipa (blank publishes for this commit)
+        default: ""
+      message:
+        description: Update message (blank uses the commit subject)
+        default: ""
+
+permissions:
+  contents: read
+concurrency:
+  group: nightshift-ios-ota
+  cancel-in-progress: false
+env:
+  APP_REPOSITORY: AffanShaikhsurab/nightshift
+  APP_REF: ${{ inputs.ref || 'main' }}
+  # https://api.github.com/meta ssh_keys; pinned so the deploy key only ever talks to GitHub.
+  GH_SSH_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+
+jobs:
+  publish:
+    name: Publish OTA
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      NIGHTSHIFT_EAS_PROJECT_ID: ${{ vars.NIGHTSHIFT_EAS_PROJECT_ID }}
+      EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+      NIGHTSHIFT_UPDATE_MESSAGE: ${{ inputs.message }}
+    steps:
+      - name: Check out the app repository
+        id: app
+        env:
+          DEPLOY_KEY: ${{ secrets.NIGHTSHIFT_DEPLOY_KEY }}
+        run: |
+          key="$RUNNER_TEMP/deploy-key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$DEPLOY_KEY" > "$key")
+          echo "github.com $GH_SSH_HOST_KEY" > "$RUNNER_TEMP/github-known-hosts"
+          export GIT_SSH_COMMAND="ssh -F /dev/null -i '$key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=$RUNNER_TEMP/github-known-hosts"
+          git init -q app
+          git -C app remote add origin "git@github.com:$APP_REPOSITORY.git"
+          git -C app config remote.origin.promisor true
+          git -C app config remote.origin.partialclonefilter blob:none
+          git -C app fetch -q --no-tags --filter=blob:none -- origin "$APP_REF"
+          sha="$(git -C app rev-parse FETCH_HEAD)"
+          git -C app checkout -q --detach "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "publishing $sha"
+      - name: Remove the deploy key
+        run: rm -f "$RUNNER_TEMP/deploy-key"
+      - uses: voidzero-dev/setup-vp@68f39c78aaf39be468cabd2afb09c162574c84af # v1.21.2
+        with:
+          version-file: app/package.json
+          node-version-file: app/package.json
+          run-install: false
+      - name: Install dependencies
+        working-directory: app
+        run: vp i --frozen-lockfile
+      - name: Runtime fingerprint of this commit
+        id: runtime
+        working-directory: app
+        run: |
+          runtime="$(bash scripts/fork-mobile-ota.sh --print-runtime)"
+          test -n "$runtime"
+          echo "value=$runtime" >> "$GITHUB_OUTPUT"
+          echo "runtime $runtime"
+      - name: Publish the update
+        working-directory: app
+        env:
+          EXPECT_RUNTIME: ${{ inputs.expect_runtime }}
+        run: |
+          if [ -n "$EXPECT_RUNTIME" ]; then
+            bash scripts/fork-mobile-ota.sh --expect-runtime "$EXPECT_RUNTIME"
+          else
+            bash scripts/fork-mobile-ota.sh
+          fi
