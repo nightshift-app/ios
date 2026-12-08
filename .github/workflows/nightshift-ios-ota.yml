@@ -34,8 +34,14 @@ jobs:
     name: Publish OTA
     runs-on: macos-26
     timeout-minutes: 45
+    # Only the values the fingerprint hashes live here; they must match the build job.
     env:
+      NIGHTSHIFT_EXPO_OWNER: ${{ vars.NIGHTSHIFT_EXPO_OWNER }}
       NIGHTSHIFT_EAS_PROJECT_ID: ${{ vars.NIGHTSHIFT_EAS_PROJECT_ID }}
+      EXPO_PUBLIC_NIGHTSHIFT_SENTRY_DSN: ${{ vars.EXPO_PUBLIC_NIGHTSHIFT_SENTRY_DSN }}
+      NIGHTSHIFT_RELAY_URL: ${{ vars.NIGHTSHIFT_RELAY_URL }}
+      NIGHTSHIFT_CLERK_PUBLISHABLE_KEY: ${{ vars.NIGHTSHIFT_CLERK_PUBLISHABLE_KEY }}
+      NIGHTSHIFT_CLERK_JWT_TEMPLATE: ${{ vars.NIGHTSHIFT_CLERK_JWT_TEMPLATE }}
       EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
       NIGHTSHIFT_UPDATE_MESSAGE: ${{ inputs.message }}
     steps:
