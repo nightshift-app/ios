@@ -16,6 +16,18 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.4.17419",
+          "buildVersion": "17419",
+          "date": "2026-12-07T23:59:58Z",
+          "localizedDescription": "Nightshift 0.4.17419, built 2026-12-07",
+          "downloadURL": "https://github.com/nightshift-app/ios/releases/download/ios-17419/Nightshift-17419.ipa",
+          "size": 43390306,
+          "sha256": "8ae955c065a1047af74c83d3283448081c6e704b976650e765ba75fd765c5104",
+          "minOSVersion": "18.0",
+          "runtimeVersion": "0e051e4b22a417e2054a04f478d89a17c8eefdb9",
+          "commit": "3dfc9b61620513805c0d49f4484395d842df73ea"
+        },
+        {
           "version": "0.4.17405",
           "buildVersion": "17405",
           "date": "2026-12-07T21:51:07Z",
@@ -122,18 +134,6 @@
           "minOSVersion": "18.0",
           "runtimeVersion": "be828befe6ca734bdfa6932eddd13365a25a7a14",
           "commit": "00049d24dbb81e3da1a909584ea38e90c3fca0ed"
-        },
-        {
-          "version": "0.4.17144",
-          "buildVersion": "17144",
-          "date": "2026-12-03T15:18:01Z",
-          "localizedDescription": "Nightshift 0.4.17144, built 2026-12-03",
-          "downloadURL": "https://github.com/nightshift-app/ios/releases/download/ios-17144/Nightshift-17144.ipa",
-          "size": 43307311,
-          "sha256": "7b0fed8d3564131d7a6c7bea74b1b49b6a07127740c26141826c42c581e4b8e7",
-          "minOSVersion": "18.0",
-          "runtimeVersion": "be828befe6ca734bdfa6932eddd13365a25a7a14",
-          "commit": "fb40974d22d0dc99cd9b7943ac5df5e5df4a9c02"
         }
       ],
       "appPermissions": {
