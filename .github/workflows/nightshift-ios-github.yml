@@ -201,7 +201,7 @@ jobs:
   publish:
     name: Release and record
     needs: [check, ship]
-    runs-on: runs-on=${{ github.run_id }}/runner=2cpu-linux-x64
+    runs-on: macos-26
     timeout-minutes: 15
     permissions:
       contents: write
