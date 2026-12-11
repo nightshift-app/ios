@@ -17,7 +17,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: nightshift-ios
+  group: nightshift-ios-github
   cancel-in-progress: false
 env:
   APP_REPOSITORY: AffanShaikhsurab/nightshift
