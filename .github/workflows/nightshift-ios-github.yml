@@ -28,7 +28,7 @@ env:
 jobs:
   check:
     name: New commits?
-    runs-on: macos-26
+    runs-on: macos-latest
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.head.outputs.sha }}
@@ -201,7 +201,7 @@ jobs:
   publish:
     name: Release and record
     needs: [check, ship]
-    runs-on: macos-26
+    runs-on: macos-latest
     timeout-minutes: 15
     permissions:
       contents: write
@@ -247,7 +247,7 @@ jobs:
           runtime="$(cat "$out/Nightshift-ios.fingerprint")"
           [[ "$runtime" =~ ^[0-9a-f]{40}$ ]] || { echo "bad fingerprint file"; exit 1; }
           hash="$(sha256sum "$out/$asset" | cut -d' ' -f1)"
-          size="$(stat -c %s "$out/$asset")"
+          size="$(wc -c < "$out/$asset" | tr -d '[:space:]')"
           trusted=feed/source.json
           first=false
           if [ ! -e "$trusted" ]; then echo "first release: no source.json yet"; first=true; trusted=/dev/null; fi
