@@ -6,14 +6,16 @@
 # runners in our AWS account (a second RunsOn stack for the nightshift-app organisation), and everything
 # that needs a Mac runs on Codemagic.
 #
-# Every 3 hours (or by hand) it looks at AffanShaikhsurab/nightshift main. JavaScript-only changes go out
-# as an EAS Update the installed app downloads by itself; a change to native code (a new runtime
-# fingerprint) builds a new unsigned .ipa, releases it here and adds it to source.json, which SideStore
-# reads. OTA and build run in one Codemagic job (the `ios-release` workflow of the app's codemagic.yaml)
-# on one OS with one environment, so their fingerprints agree. That job runs the app's dependency code
-# and holds no write access here; the `ship` job here only starts it and fetches its files, and the
-# `publish` job, which runs no app code, holds the write token.
-# Logs of a public repository are public: never echo secrets or private file contents.name: Nightshift iOS
+# Every 3 hours (or by hand) it looks at AffanShaikhsurab/nightshift main. A commit whose runtime
+# fingerprint matches the installed build's goes out as an EAS Update the app downloads by itself; a
+# different fingerprint, or a first release with no source.json yet, builds a new unsigned .ipa,
+# releases it here and adds it to source.json, which SideStore reads. There is no force-build override:
+# the fingerprint decides. OTA and build run in one Codemagic job (the `ios-release` workflow of the
+# app's codemagic.yaml) on one OS with one environment, so their fingerprints agree. That job runs the
+# app's dependency code and holds no write access here; the `ship` job here only starts it and fetches
+# its files, and the `publish` job, which runs no app code, holds the write token.
+# Logs of a public repository are public: never echo secrets or private file contents.
+name: Nightshift iOS
 on:
   schedule:
     # Every 3 hours, not hourly: each new commit now costs a Codemagic macOS run for its EAS Update (5 to 8 minutes
@@ -24,10 +26,6 @@ on:
       ref:
         description: Branch or full commit SHA of the app repository
         default: main
-      build:
-        description: Build a new .ipa even when only JavaScript changed
-        type: boolean
-        default: false
 permissions:
   contents: read
 concurrency:
@@ -36,7 +34,6 @@ concurrency:
 env:
   APP_REPOSITORY: AffanShaikhsurab/nightshift
   APP_REF: ${{ inputs.ref || 'main' }}
-  FORCE_BUILD: ${{ inputs.build || false }}
   # https://api.github.com/meta ssh_keys; pinned so the deploy key only ever talks to GitHub.
   GH_SSH_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
 jobs:
@@ -83,9 +80,10 @@ jobs:
           git init -q app
           git -C app fetch -q --no-tags --depth=1 --filter=tree:0 -- "git@github.com:$APP_REPOSITORY.git" "$APP_REF"
           sha="$(git -C app rev-parse FETCH_HEAD)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad commit sha"; exit 1; }
           last="$(cat feed/last-sha 2>/dev/null || true)"
           run=true
-          if [ "$sha" = "$last" ] && [ "$FORCE_BUILD" != "true" ]; then run=false; fi
+          if [ "$sha" = "$last" ]; then run=false; fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "head $sha, last shipped ${last:-none}, run $run"
@@ -114,7 +112,8 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       # EXPECT_RUNTIME is the runtime of the build phones have installed (newest source.json entry). The
-      # Codemagic job publishes an EAS Update when this commit's runtime equals it, and builds otherwise.
+      # Codemagic job publishes an EAS Update when this commit's runtime equals it, and builds when it
+      # differs or when there is no source.json yet (first release). A malformed source.json stops here.
       - name: Start the Codemagic build
         id: start
         # The values the runtime fingerprint hashes (the old macOS job set them from these same variables).
@@ -129,9 +128,15 @@ jobs:
           set -euo pipefail
           [ -n "$CODEMAGIC_API_TOKEN" ] || { echo "::error::the CODEMAGIC_API_TOKEN secret is not set"; exit 1; }
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "bad commit"; exit 1; }
-          expect="$(jq -r '.apps[0].versions[0].runtimeVersion // ""' feed/source.json 2>/dev/null || true)"
-          body="$(jq -n --arg app "$CODEMAGIC_APP_ID" --arg sha "$SHA" --arg expect "$expect" --arg force "$FORCE_BUILD" '
-            {appId: $app, workflowId: "ios-release", branch: "main", environment: {variables: ({APP_SHA: $sha, EXPECT_RUNTIME: $expect, FORCE_BUILD: $force}
+          if [ -e feed/source.json ]; then
+            expect="$(jq -er 'select(.apps[0].bundleIdentifier == "com.affanshaikhsurab.nightshift") | .apps[0].versions[0].runtimeVersion | select(type == "string") | select(test("^[0-9a-f]{40}$"))' feed/source.json)" \
+              || { echo "::error::feed/source.json has no valid 40-lowercase-hex runtimeVersion"; exit 1; }
+          else
+            [ ! -e feed/last-sha ] || { echo "Existing installation has no feed"; exit 1; }
+            expect=""
+          fi
+          body="$(jq -n --arg app "$CODEMAGIC_APP_ID" --arg sha "$SHA" --arg expect "$expect" '
+            {appId: $app, workflowId: "ios-release", branch: "main", environment: {variables: ({APP_SHA: $sha, EXPECT_RUNTIME: $expect, FIRST_RELEASE: (if $expect == "" then "true" else "false" end)}
               + ($ENV | with_entries(select((.key | test("^(NIGHTSHIFT_|EXPO_PUBLIC_NIGHTSHIFT_)")) and .key != "NIGHTSHIFT_DEPLOY_KEY" and .value != ""))))}}')"
           id="$(curl -fsS -X POST https://api.codemagic.io/builds -H "x-auth-token: $CODEMAGIC_API_TOKEN" \
             -H 'Content-Type: application/json' -d "$body" | jq -r '.buildId')"
@@ -169,7 +174,7 @@ jobs:
           curl -fsS -H "x-auth-token: $CODEMAGIC_API_TOKEN" "$api" \
             | jq -r --arg app "$CODEMAGIC_APP_ID" '.data | select(.app_id == $app and .workflow.id == "ios-release") | .artifacts[] | [.name, .short_lived_download_url] | @tsv' \
             > "$RUNNER_TEMP/artifacts.tsv"
-          ipa=""; bundle=""
+          ipa=""; bundle=""; mode_artifact=""
           while IFS=$'\t' read -r name url; do
             case "$name" in
               Nightshift-*.ipa)
@@ -179,19 +184,33 @@ jobs:
               *_artifacts.zip)
                 [ -z "$bundle" ] || { echo "two bundles"; exit 1; }
                 bundle="$RUNNER_TEMP/bundle.zip"; curl -fsSL -o "$bundle" "$url" ;;
-              mode) ;;
+              mode)
+                [ -z "$mode_artifact" ] || { echo "two mode artifacts"; exit 1; }
+                mode_artifact="$RUNNER_TEMP/mode"; curl -fsSL -o "$mode_artifact" "$url" ;;
               *) echo "unexpected artifact: $name"; exit 1 ;;
             esac
           done < "$RUNNER_TEMP/artifacts.tsv"
+          mode=""
+          if [ -n "$mode_artifact" ]; then
+            mode="$(cat "$mode_artifact")"
+            case "$mode" in ota|build) ;; *) echo "unexpected mode artifact: $mode"; exit 1 ;; esac
+          fi
           if [ -z "$ipa" ]; then
+            if [ -z "$mode" ] && [ -n "$bundle" ]; then
+              mode="$(unzip -p "$bundle" build/release/mode)"
+            fi
+            [ "$mode" = ota ] || { echo "Missing explicit OTA success artifact"; exit 1; }
             echo "mode=ota" >> "$GITHUB_OUTPUT"; echo "JavaScript update only; no .ipa"; exit 0
           fi
+          [ "$mode" != ota ] || { echo "ota mode produced an .ipa"; exit 1; }
           [ -n "$bundle" ] || { echo "the bundle is missing"; exit 1; }
           for name in Nightshift-ios.commit Nightshift-ios.fingerprint source.json; do
             unzip -p "$bundle" "build/release/$name" > "$out/$name"
             test -s "$out/$name" || { echo "empty $name in the bundle"; exit 1; }
           done
           [ "$(cat "$out/Nightshift-ios.commit")" = "$SHA" ] || { echo "the build is not of $SHA"; exit 1; }
+          runtime="$(cat "$out/Nightshift-ios.fingerprint")"
+          [[ "$runtime" =~ ^[0-9a-f]{40}$ ]] || { echo "bad fingerprint file"; exit 1; }
           build_number="${ipa#Nightshift-}"; build_number="${build_number%.ipa}"
           echo "mode=build" >> "$GITHUB_OUTPUT"
           echo "build=$build_number" >> "$GITHUB_OUTPUT"

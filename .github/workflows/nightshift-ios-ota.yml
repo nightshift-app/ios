@@ -12,7 +12,7 @@ on:
         description: Branch or full commit SHA of the app repository
         default: main
       expect_runtime:
-        description: Runtime fingerprint of the installed .ipa (blank publishes for this commit)
+        description: Optional extra check against the latest SideStore runtime
         default: ""
       message:
         description: Update message (blank uses the commit subject)
@@ -21,7 +21,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: nightshift-ios-ota
+  group: nightshift-ios-github
   cancel-in-progress: false
 env:
   APP_REPOSITORY: AffanShaikhsurab/nightshift
@@ -42,9 +42,12 @@ jobs:
       NIGHTSHIFT_RELAY_URL: ${{ vars.NIGHTSHIFT_RELAY_URL }}
       NIGHTSHIFT_CLERK_PUBLISHABLE_KEY: ${{ vars.NIGHTSHIFT_CLERK_PUBLISHABLE_KEY }}
       NIGHTSHIFT_CLERK_JWT_TEMPLATE: ${{ vars.NIGHTSHIFT_CLERK_JWT_TEMPLATE }}
-      EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-      NIGHTSHIFT_UPDATE_MESSAGE: ${{ inputs.message }}
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: feed
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
       - name: Check out the app repository
         id: app
         env:
@@ -79,16 +82,18 @@ jobs:
         working-directory: app
         run: |
           runtime="$(bash scripts/fork-mobile-ota.sh --print-runtime)"
-          test -n "$runtime"
+          [[ "$runtime" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          installed="$(jq -er '.apps[0] | select(.bundleIdentifier == "com.affanshaikhsurab.nightshift") | .versions[0].runtimeVersion | select(type == "string")' ../feed/source.json)"
+          [[ "$installed" =~ ^[0-9a-f]{40}$ && "$installed" == "$runtime" ]] || { echo "Incompatible runtime"; exit 1; }
           echo "value=$runtime" >> "$GITHUB_OUTPUT"
           echo "runtime $runtime"
       - name: Publish the update
         working-directory: app
         env:
-          EXPECT_RUNTIME: ${{ inputs.expect_runtime }}
+          EXPECT_RUNTIME: ${{ steps.runtime.outputs.value }}
+          REQUESTED_RUNTIME: ${{ inputs.expect_runtime }}
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          NIGHTSHIFT_UPDATE_MESSAGE: ${{ inputs.message }}
         run: |
-          if [ -n "$EXPECT_RUNTIME" ]; then
-            bash scripts/fork-mobile-ota.sh --expect-runtime "$EXPECT_RUNTIME"
-          else
-            bash scripts/fork-mobile-ota.sh
-          fi
+          [[ -z "$REQUESTED_RUNTIME" || "$REQUESTED_RUNTIME" == "$EXPECT_RUNTIME" ]] || exit 1
+          bash scripts/fork-mobile-ota.sh --expect-runtime "$EXPECT_RUNTIME"

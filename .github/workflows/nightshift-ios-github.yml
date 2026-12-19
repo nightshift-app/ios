@@ -3,11 +3,11 @@
 # no-GitHub-hosted-runner rule, used while Codemagic's free minutes are used up. Logs of a public
 # repository are public: never echo secrets or private file contents.
 #
-# It looks at AffanShaikhsurab/nightshift at the ref given, builds a new unsigned .ipa, releases it here
-# and adds it to source.json, which SideStore reads. The build runs the app's dependency code and has
+# Matching native runtimes ship via EAS Update. Only a first release or a changed runtime builds
+# an unsigned .ipa for SideStore. The build runs the app's dependency code and has
 # only read access here; a separate job without any app code holds the write token and publishes what
 # it produced.
-name: Nightshift iOS (GitHub macOS build)
+name: Nightshift iOS (OTA or new IPA)
 on:
   workflow_dispatch:
     inputs:
@@ -22,7 +22,6 @@ concurrency:
 env:
   APP_REPOSITORY: AffanShaikhsurab/nightshift
   APP_REF: ${{ inputs.ref || 'main' }}
-  FORCE_BUILD: true
   # https://api.github.com/meta ssh_keys; pinned so the deploy key only ever talks to GitHub.
   GH_SSH_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
 jobs:
@@ -71,7 +70,7 @@ jobs:
           sha="$(git -C app rev-parse FETCH_HEAD)"
           last="$(cat feed/last-sha 2>/dev/null || true)"
           run=true
-          if [ "$sha" = "$last" ] && [ "$FORCE_BUILD" != "true" ]; then run=false; fi
+          if [ "$sha" = "$last" ]; then run=false; fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "head $sha, last shipped ${last:-none}, run $run"
@@ -80,7 +79,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/deploy-key"
 
   ship:
-    name: New .ipa (GitHub macOS)
+    name: Compare runtime and ship
     needs: check
     if: needs.check.outputs.run == 'true'
     runs-on: macos-26
@@ -150,13 +149,43 @@ jobs:
         working-directory: app
         run: |
           runtime="$(bash scripts/fork-mobile-ota.sh --print-runtime)"
-          test -n "$runtime"
+          [[ "$runtime" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid candidate fingerprint"; exit 1; }
           echo "value=$runtime" >> "$GITHUB_OUTPUT"
-      # This workflow only builds; the Codemagic pipeline owns the OTA path.
-      - name: Build mode
+      - name: Compare with the latest SideStore release
         id: ota
-        run: echo "mode=build" >> "$GITHUB_OUTPUT"
+        env:
+          RUNTIME: ${{ steps.runtime.outputs.value }}
+        run: |
+          node <<'NODE'
+          const fs = require("node:fs");
+          const candidate = process.env.RUNTIME;
+          const valid = value => typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
+          if (!valid(candidate)) throw Error("Invalid candidate runtime");
+          let mode = "build";
+          if (fs.existsSync("feed/source.json")) {
+            const app = JSON.parse(fs.readFileSync("feed/source.json", "utf8")).apps?.[0];
+            const installed = app?.versions?.[0]?.runtimeVersion;
+            if (app?.bundleIdentifier !== "com.affanshaikhsurab.nightshift" || !valid(installed))
+              throw Error("Invalid SideStore release");
+            if (installed === candidate) mode = "ota";
+          } else if (fs.existsSync("feed/last-sha")) {
+            throw Error("Missing SideStore feed for existing installation");
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, "mode=" + mode + "\n");
+          console.log("Delivery mode", mode);
+          NODE
+      - name: Publish compatible JavaScript
+        if: steps.ota.outputs.mode == 'ota'
+        working-directory: app
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          EXPECTED_RUNTIME: ${{ steps.runtime.outputs.value }}
+          NIGHTSHIFT_UPDATE_MESSAGE: Nightshift ${{ needs.check.outputs.sha }}
+        run: |
+          : "${EXPO_TOKEN:?Missing Expo token}"
+          bash scripts/fork-mobile-ota.sh --expect-runtime "$EXPECTED_RUNTIME"
       - name: Xcode version
+        if: steps.ota.outputs.mode == 'build'
         run: xcodebuild -version
       - name: Build the unsigned .ipa
         if: steps.ota.outputs.mode == 'build'
@@ -246,7 +275,7 @@ jobs:
           for name in "$asset" Nightshift-ios.fingerprint source.json; do test -f "$out/$name"; done
           runtime="$(cat "$out/Nightshift-ios.fingerprint")"
           [[ "$runtime" =~ ^[0-9a-f]{40}$ ]] || { echo "bad fingerprint file"; exit 1; }
-          hash="$(sha256sum "$out/$asset" | cut -d' ' -f1)"
+          hash="$((command -v sha256sum >/dev/null && sha256sum "$out/$asset" || shasum -a 256 "$out/$asset") | cut -d' ' -f1)"
           size="$(wc -c < "$out/$asset" | tr -d '[:space:]')"
           trusted=feed/source.json
           first=false
