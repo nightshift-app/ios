@@ -16,6 +16,18 @@
       "category": "developer",
       "versions": [
         {
+          "version": "0.4.20039",
+          "buildVersion": "20039",
+          "date": "2026-12-19T21:36:37Z",
+          "localizedDescription": "Nightshift 0.4.20039, built 2026-12-19",
+          "downloadURL": "https://github.com/nightshift-app/ios/releases/download/ios-20039/Nightshift-20039.ipa",
+          "size": 48662620,
+          "sha256": "ac69cef7d10e1e7a3b6ac6ea4f99726383404904bd7ac55ff31602104c8cca7c",
+          "minOSVersion": "18.0",
+          "runtimeVersion": "839d8a001cd713f42fc8b908a091331ca3b10f6b",
+          "commit": "3dd3f736c8be20d14aaa0d6cfaae85a9a5034166"
+        },
+        {
           "version": "0.4.17798",
           "buildVersion": "17798",
           "date": "2026-12-19T08:31:25Z",
@@ -122,28 +134,16 @@
           "minOSVersion": "18.0",
           "runtimeVersion": "0e051e4b22a417e2054a04f478d89a17c8eefdb9",
           "commit": "c00c5a61f79ee41c8215f1f40241616b0c72aa22"
-        },
-        {
-          "version": "0.4.17431",
-          "buildVersion": "17431",
-          "date": "2026-12-08T12:41:49Z",
-          "localizedDescription": "Nightshift 0.4.17431, built 2026-12-08",
-          "downloadURL": "https://github.com/nightshift-app/ios/releases/download/ios-17431/Nightshift-17431.ipa",
-          "size": 43390095,
-          "sha256": "a7b9e171f47ce3739c7d0cef2276af8208ef06cd08e301c663f5faf0f5c0e040",
-          "minOSVersion": "18.0",
-          "runtimeVersion": "0e051e4b22a417e2054a04f478d89a17c8eefdb9",
-          "commit": "9d92c9e13b4efff740a5016abb6a14008c5a97a9"
         }
       ],
       "appPermissions": {
         "entitlements": [],
         "privacy": {
-          "NSCameraUsageDescription": "Allow Nightshift to access your camera so you can scan pairing QR codes.",
+          "NSCameraUsageDescription": "Allow T3 Code to use your camera to scan pairing QR codes and capture photos and videos to attach.",
           "NSFaceIDUsageDescription": "Allow Nightshift to access your Face ID biometric data.",
           "NSLocalNetworkUsageDescription": "Allow T3 Code to connect to T3 Code servers on your local network or tailnet.",
-          "NSMicrophoneUsageDescription": "Allow T3 Code to use your microphone for voice input.",
-          "NSPhotoLibraryAddUsageDescription": "Allow T3 Code to save images to your photo library."
+          "NSMicrophoneUsageDescription": "Allow T3 Code to use your microphone for voice input and video recording.",
+          "NSPhotoLibraryAddUsageDescription": "Allow T3 Code to save images and videos to your photo library."
         }
       }
     }
