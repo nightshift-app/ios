@@ -14,6 +14,10 @@ on:
       ref:
         description: Branch or full commit SHA of the app repository
         default: main
+      development:
+        description: Build an encrypted Nightshift Dev IPA for Metro without publishing
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -21,6 +25,7 @@ concurrency:
   cancel-in-progress: false
 env:
   APP_REPOSITORY: AffanShaikhsurab/nightshift
+  DEVELOPMENT: ${{ inputs.development }}
   APP_REF: ${{ inputs.ref || 'main' }}
   # https://api.github.com/meta ssh_keys; pinned so the deploy key only ever talks to GitHub.
   GH_SSH_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
@@ -70,7 +75,7 @@ jobs:
           sha="$(git -C app rev-parse FETCH_HEAD)"
           last="$(cat feed/last-sha 2>/dev/null || true)"
           run=true
-          if [ "$sha" = "$last" ]; then run=false; fi
+          if [ "$sha" = "$last" ] && [ "$DEVELOPMENT" != true ]; then run=false; fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "head $sha, last shipped ${last:-none}, run $run"
@@ -144,7 +149,68 @@ jobs:
         run: vp i --frozen-lockfile
       # Resolved on the fresh checkout, the state every later run compares against: `expo prebuild`
       # in the build step adds an ios/ directory that a later resolve would hash too.
+      - name: Build and encrypt the development client
+        if: inputs.development
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ios-dev"
+          mkdir -p "$out"
+          OUT_DIR="$out" bash scripts/fork-ios-build.sh --dev >"$RUNNER_TEMP/native.log" 2>&1 || {
+            echo "::error::Development build failed. See the encrypted build log."
+            exit 1
+          }
+          test -s "$out/Nightshift-unsigned.ipa"
+      - name: Encrypt private build output for the maintainer
+        if: always() && inputs.development
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/recipient.crt" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEEzCCAnugAwIBAgIUVlIBy2fciPy5T38UV0b4CqTWXU0wDQYJKoZIhvcNAQEL
+          BQAwGTEXMBUGA1UEAwwOTmlnaHRzaGlmdCBEZXYwHhcNMjYxMjE5MDkxOTM1WhcN
+          MjcxMjE5MDkxOTM1WjAZMRcwFQYDVQQDDA5OaWdodHNoaWZ0IERldjCCAaIwDQYJ
+          KoZIhvcNAQEBBQADggGPADCCAYoCggGBAMjhqzSauWmPxhp/O+gfOVpe8akBDMDX
+          NCWTkOTuYjzixqt95h2Nem2ExIpnNUow/6+m+MM+eshnUedAbEkeRfqA0jSxwm0P
+          twlL4kj/WZPtcKWg4PQuu5o/Cb7jtN6G1A97uQJABugEjscJS4BKxN4zMSn26Xn8
+          O8be3LIKa6xGPKwn4gQL0c0vKkazGWb76gTK5iBq8ZYS+KbQeKmGRr2JIKIFNr3o
+          w2kE2XSyzkVY98HXQm/uF2+22Epsgtn/hWIZ1aQkSpwabxYkmp7O79dzgyQjfKRu
+          Cq2fgcQSeQLFFZqyVISfOU+iTIZBkJq9gFIijpnphZGW7ylJKSMxetTJsazkNvKi
+          mC03+bAY1bpXdvz+rHwnuyNLoMzdx5JvXsdrsF1k1AUHEmZ3+OFizARckSkyWCSh
+          tu4xbfZQoPvDpSJTeivT7E5qRTtDDBxqm85SZ5uQc5dSbPNnOgOzqKF91tdtsPeM
+          pVl4DkMNmWtHfkn48WjLw4u3o124XrK0kwIDAQABo1MwUTAdBgNVHQ4EFgQUk/kf
+          fv6AwX/py7MQkNFs0GpfunQwHwYDVR0jBBgwFoAUk/kffv6AwX/py7MQkNFs0Gpf
+          unQwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAYEAxBvEJVfwoOWJ
+          gVQG6TRyAWGr8hTuHAyaO4XqygZM8pyZaxFXkjP76X8GmLo7RGojyHOK8Q2UwLhP
+          nW0fyRHbND/hShVITuWsJcPKHTkT4rbIB8A2vStEpLJa4nrZhjkFiphf5V69hM+P
+          RU73ThIAzkWS/2KAvFOpeiRLpHalwYhYBNIkRrv8umas6I6qJpjXG181jX/uyR8y
+          NWZ5vafCmhxs57F6EKO7fplwJWUHgT/W7Cl2mR1pIPGj67uY+W1T0TRu6wAmJ+Xf
+          Ou9IRXv/uwkOjViE5CuWu02fptE5wy08aefVgfcHUS3hXNhNXyNxCEceel14fNsh
+          QtcIc1o1pUPe9PTlzCpUYDw8bf+vD8YB+Xtkw+39fqQtXgUkIQBrZnwcqQDdV7Nm
+          B5NptTuCw2WvzGj2ASzImN9Zo/6TxD4kUa3xsOCGtilnEkMTee8DY4LtvYAOtuVk
+          ry7M4mR4dAzgt9Gw2GO7cwEgRhinH5AI3RNT/0cpGWgvkSn7GZGT
+          -----END CERTIFICATE-----
+          CERT
+          openssl3="$(brew --prefix openssl@3)/bin/openssl"
+          for input in "$RUNNER_TEMP/native.log" "$RUNNER_TEMP/ios-dev/Nightshift-unsigned.ipa"; do
+            [ -s "$input" ] || continue
+            "$openssl3" cms -encrypt -binary -aes-256-gcm -in "$input" -outform DER \
+              -out "$RUNNER_TEMP/$(basename "$input").cms" "$RUNNER_TEMP/recipient.crt"
+          done
+          test -s "$RUNNER_TEMP/Nightshift-unsigned.ipa.cms"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && inputs.development
+        with:
+          name: encrypted-nightshift-dev
+          path: |
+            ${{ runner.temp }}/Nightshift-unsigned.ipa.cms
+            ${{ runner.temp }}/native.log.cms
+          if-no-files-found: error
+          retention-days: 1
       - name: Runtime fingerprint of this commit
+        if: ${{ !inputs.development }}
         id: runtime
         working-directory: app
         run: |
@@ -153,6 +219,7 @@ jobs:
           echo "value=$runtime" >> "$GITHUB_OUTPUT"
       - name: Compare with the latest SideStore release
         id: ota
+        if: ${{ !inputs.development }}
         env:
           RUNTIME: ${{ steps.runtime.outputs.value }}
         run: |
@@ -230,6 +297,7 @@ jobs:
   publish:
     name: Release and record
     needs: [check, ship]
+    if: ${{ !inputs.development }}
     runs-on: macos-latest
     timeout-minutes: 15
     permissions:
