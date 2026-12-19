@@ -128,7 +128,8 @@ jobs:
           git -C app config remote.origin.partialclonefilter blob:none
           git -C app fetch -q --no-tags --filter=blob:none -- origin "$SHA"
           git -C app checkout -q --detach "$SHA"
-          echo "build=$(git -C app rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
+          # 20000 + count: the Phase 3 history restarted the count below the installed 0.4.17798.
+          echo "build=$((20000 + $(git -C app rev-list --count HEAD)))" >> "$GITHUB_OUTPUT"
       - name: No deploy key or token is left behind
         run: |
           rm -f "$RUNNER_TEMP/deploy-key"
