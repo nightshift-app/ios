@@ -247,10 +247,12 @@ jobs:
         working-directory: app
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           EXPECTED_RUNTIME: ${{ steps.runtime.outputs.value }}
           NIGHTSHIFT_UPDATE_MESSAGE: Nightshift ${{ needs.check.outputs.sha }}
         run: |
           : "${EXPO_TOKEN:?Missing Expo token}"
+          : "${SENTRY_AUTH_TOKEN:?Missing Sentry token}"
           bash scripts/fork-mobile-ota.sh --expect-runtime "$EXPECTED_RUNTIME"
       - name: Xcode version
         if: steps.ota.outputs.mode == 'build'
