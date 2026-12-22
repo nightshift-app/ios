@@ -87,6 +87,17 @@ jobs:
           [[ "$installed" =~ ^[0-9a-f]{40}$ && "$installed" == "$runtime" ]] || { echo "Incompatible runtime"; exit 1; }
           echo "value=$runtime" >> "$GITHUB_OUTPUT"
           echo "runtime $runtime"
+      # Per-source fingerprint, to diff against a Linux run (which gets a different runtime). Never blocks the publish.
+      - name: Fingerprint sources
+        working-directory: app/apps/mobile
+        continue-on-error: true
+        run: APP_VARIANT=production NIGHTSHIFT_MOBILE=1 T3CODE_IOS_PERSONAL_TEAM=1 T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID=com.affanshaikhsurab.nightshift T3CODE_MOBILE_VERSION=0.4.0 EXPO_NO_GIT_STATUS=1 CI=1 EXPO_PUBLIC_NIGHTSHIFT_RELEASE_SHA="$(git rev-parse HEAD)" npx expo-updates fingerprint:generate --platform ios > "$RUNNER_TEMP/fingerprint-ios.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        with:
+          name: fingerprint-ios
+          path: ${{ runner.temp }}/fingerprint-ios.json
+          retention-days: 7
       - name: Publish the update
         working-directory: app
         env:
