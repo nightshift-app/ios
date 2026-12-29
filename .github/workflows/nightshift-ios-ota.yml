@@ -1,11 +1,16 @@
 name: Nightshift Expo runtime check
 on:
+  push:
+    branches: [check/expo-runtime-1229]
   workflow_dispatch:
     inputs:
       publish:
         description: Publish verified iOS export after clearance
         type: boolean
         default: false
+concurrency:
+  group: nightshift-ios-expo-publish
+  cancel-in-progress: false
 permissions:
   contents: read
 env:
@@ -87,7 +92,7 @@ jobs:
         working-directory: launch
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-          PUBLISH: ${{ inputs.publish }}
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
           EAS_NO_VCS: "1"
         run: |
           export EAS_PROJECT_ROOT="$PWD"
