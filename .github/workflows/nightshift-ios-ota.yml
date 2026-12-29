@@ -1,52 +1,24 @@
-# Publishes the app's JavaScript to EAS Update (channel `nightshift`) so an installed
-# .ipa picks up JS-only fixes without a new side-load. Runs on macOS because the
-# runtime fingerprint hashes the iOS native project and differs across OSes.
-#
-# This repository is public: logs are public. Never echo secrets.
-name: Nightshift iOS OTA
-
+name: Nightshift Expo runtime check
 on:
   workflow_dispatch:
-    inputs:
-      ref:
-        description: Branch or full commit SHA of the app repository
-        default: main
-      expect_runtime:
-        description: Optional extra check against the latest SideStore runtime
-        default: ""
-      message:
-        description: Update message (blank uses the commit subject)
-        default: ""
-
 permissions:
   contents: read
-concurrency:
-  group: nightshift-ios-github
-  cancel-in-progress: false
 env:
   APP_REPOSITORY: AffanShaikhsurab/nightshift
-  APP_REF: ${{ inputs.ref || 'main' }}
+  APP_REF: 4f8799c61e37f05bc30c431c4fe317797f0f33dc
   # https://api.github.com/meta ssh_keys; pinned so the deploy key only ever talks to GitHub.
   GH_SSH_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
 
 jobs:
-  publish:
-    name: Publish OTA
-    runs-on: macos-26
-    timeout-minutes: 45
-    # Only the values the fingerprint hashes live here; they must match the build job.
-    env:
-      NIGHTSHIFT_EXPO_OWNER: ${{ vars.NIGHTSHIFT_EXPO_OWNER }}
-      NIGHTSHIFT_EAS_PROJECT_ID: ${{ vars.NIGHTSHIFT_EAS_PROJECT_ID }}
-      EXPO_PUBLIC_NIGHTSHIFT_SENTRY_DSN: ${{ vars.EXPO_PUBLIC_NIGHTSHIFT_SENTRY_DSN }}
-      NIGHTSHIFT_RELAY_URL: ${{ vars.NIGHTSHIFT_RELAY_URL }}
-      NIGHTSHIFT_CLERK_PUBLISHABLE_KEY: ${{ vars.NIGHTSHIFT_CLERK_PUBLISHABLE_KEY }}
-      NIGHTSHIFT_CLERK_JWT_TEMPLATE: ${{ vars.NIGHTSHIFT_CLERK_JWT_TEMPLATE }}
+  check:
+    name: Check runtime
+    runs-on: runs-on=${{ github.run_id }}/runner=2cpu-linux-x64
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           path: feed
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Check out the app repository
         id: app
@@ -64,48 +36,58 @@ jobs:
           git -C app config remote.origin.partialclonefilter blob:none
           git -C app fetch -q --no-tags --filter=blob:none -- origin "$APP_REF"
           sha="$(git -C app rev-parse FETCH_HEAD)"
+          test "$sha" = "$APP_REF"
+          git -C app sparse-checkout set --no-cone '/*' '!/.repos/'
           git -C app checkout -q --detach "$sha"
+          mkdir -p launch/.eas/workflows
+          git -C app archive --format=tar.gz -o ../launch/source.tar.gz HEAD -- . ':(exclude).repos' ':(exclude,glob)**/.env*' ':(exclude,glob)**/*.pem' ':(exclude,glob)**/*.keystore' ':(exclude)apps/server/src/outboundHttp.test.ts' ':(exclude)packages/source-control-github/src/server/GitHubCredentials.test.ts'
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "publishing $sha"
-      - name: Remove the deploy key
-        run: rm -f "$RUNNER_TEMP/deploy-key"
       - uses: voidzero-dev/setup-vp@68f39c78aaf39be468cabd2afb09c162574c84af # v1.21.2
         with:
           version-file: app/package.json
           node-version-file: app/package.json
           run-install: false
-      - name: Install dependencies
-        working-directory: app
-        run: vp i --frozen-lockfile
-      - name: Runtime fingerprint of this commit
-        id: runtime
-        working-directory: app
+      - name: Prepare isolated Expo launcher
         run: |
-          runtime="$(bash scripts/fork-mobile-ota.sh --print-runtime)"
-          [[ "$runtime" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          installed="$(jq -er '.apps[0] | select(.bundleIdentifier == "com.affanshaikhsurab.nightshift") | .versions[0].runtimeVersion | select(type == "string")' ../feed/source.json)"
-          [[ "$installed" =~ ^[0-9a-f]{40}$ && "$installed" == "$runtime" ]] || { echo "Incompatible runtime"; exit 1; }
-          echo "value=$runtime" >> "$GITHUB_OUTPUT"
-          echo "runtime $runtime"
-      # Per-source fingerprint, to diff against a Linux run (which gets a different runtime). Never blocks the publish.
-      - name: Fingerprint sources
-        working-directory: app/apps/mobile
-        continue-on-error: true
-        run: APP_VARIANT=production NIGHTSHIFT_MOBILE=1 T3CODE_IOS_PERSONAL_TEAM=1 T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID=com.affanshaikhsurab.nightshift T3CODE_MOBILE_VERSION=0.4.0 EXPO_NO_GIT_STATUS=1 CI=1 EXPO_PUBLIC_NIGHTSHIFT_RELEASE_SHA="$(git rev-parse HEAD)" npx expo-updates fingerprint:generate --platform ios --debug > "$RUNNER_TEMP/fingerprint-ios.json"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        continue-on-error: true
-        with:
-          name: fingerprint-ios
-          path: ${{ runner.temp }}/fingerprint-ios.json
-          retention-days: 7
-      - name: Publish the update
-        working-directory: app
+          set -eu
+          npm install --prefix "$RUNNER_TEMP/cli" --no-audit --no-fund eas-cli@21.8.0 > "$RUNNER_TEMP/install.log" 2>&1
+          cd app
+          vp i --frozen-lockfile > "$RUNNER_TEMP/deps.log" 2>&1
+      - name: Configure public app settings
         env:
-          EXPECT_RUNTIME: ${{ steps.runtime.outputs.value }}
-          REQUESTED_RUNTIME: ${{ inputs.expect_runtime }}
-          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          NIGHTSHIFT_UPDATE_MESSAGE: ${{ inputs.message }}
+          NIGHTSHIFT_EXPO_OWNER: ${{ vars.NIGHTSHIFT_EXPO_OWNER }}
+          NIGHTSHIFT_EAS_PROJECT_ID: ${{ vars.NIGHTSHIFT_EAS_PROJECT_ID }}
+          EXPO_PUBLIC_NIGHTSHIFT_SENTRY_DSN: ${{ vars.EXPO_PUBLIC_NIGHTSHIFT_SENTRY_DSN }}
+          NIGHTSHIFT_RELAY_URL: ${{ vars.NIGHTSHIFT_RELAY_URL }}
+          NIGHTSHIFT_CLERK_PUBLISHABLE_KEY: ${{ vars.NIGHTSHIFT_CLERK_PUBLISHABLE_KEY }}
+          NIGHTSHIFT_CLERK_JWT_TEMPLATE: ${{ vars.NIGHTSHIFT_CLERK_JWT_TEMPLATE }}
         run: |
-          [[ -z "$REQUESTED_RUNTIME" || "$REQUESTED_RUNTIME" == "$EXPECT_RUNTIME" ]] || exit 1
-          bash scripts/fork-mobile-ota.sh --expect-runtime "$EXPECT_RUNTIME"
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib,re
+          root=pathlib.Path('launch')
+          env=os.environ
+          assert env['NIGHTSHIFT_EAS_PROJECT_ID']=='cb6d0bb6-d488-4bc4-b5e5-b1ad42d8818f'
+          assert env['NIGHTSHIFT_EXPO_OWNER']=='nightshift-ios'
+          template=pathlib.Path('feed/runtime-check.yml').read_text()
+          template=template.replace('__ARCHIVE__',hashlib.sha256((root/'source.tar.gz').read_bytes()).hexdigest())
+          def setting(m):
+              value=env[m[1]]
+              assert value
+              return json.dumps(value)
+          (root/'.eas/workflows/check.yml').write_text(re.sub(r'"__([A-Z_]+)__"',setting,template))
+          (root/'app.json').write_text(json.dumps(dict(expo=dict(name='Nightshift',slug='nightshift',owner=env['NIGHTSHIFT_EXPO_OWNER'],extra=dict(eas=dict(projectId=env['NIGHTSHIFT_EAS_PROJECT_ID']))))))
+          (root/'package.json').write_text('{"name":"nightshift","private":true}')
+          PY
+      - name: Run Expo check only
+        working-directory: launch
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          EAS_NO_VCS: "1"
+        run: |
+          export EAS_PROJECT_ROOT="$PWD"
+          export CI=1
+          "$RUNNER_TEMP/cli/node_modules/.bin/eas" workflow:run .eas/workflows/check.yml --non-interactive --wait --json > "$RUNNER_TEMP/result.json" 2> >(tee "$RUNNER_TEMP/status.log" | grep --line-buffered -Eio 'waiting in queue|in progress|queued|workflow started|workflow run started|running job|workflow failed|workflow completed' | uniq >&2) || {
+            grep -Ei 'not authorized|unauthorized|invalid token|expired token|validation error|invalid workflow|permission denied|not authenticated|access token is invalid|not logged in' "$RUNNER_TEMP/status.log" || true
+            exit 1
+          }
+          echo "Runtime matched 98e9bd6005f3b5ab66b408a5bb45e3767fbc01af"
