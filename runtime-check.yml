@@ -1,4 +1,10 @@
 name: Nightshift iOS runtime
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        default: false
 jobs:
   runtime:
     runs_on: macos-medium
@@ -16,6 +22,12 @@ jobs:
       NIGHTSHIFT_WORKSPACE_ORIGIN: https://cloud.nightshift-connect.com
       EXPO_PUBLIC_NIGHTSHIFT_RELEASE_SHA: 4f8799c61e37f05bc30c431c4fe317797f0f33dc
       NIGHTSHIFT_UPDATE_MESSAGE: "Nightshift cloud 4f8799c6"
+      APP_VARIANT: production
+      NIGHTSHIFT_MOBILE: "1"
+      T3CODE_IOS_PERSONAL_TEAM: "1"
+      T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID: com.affanshaikhsurab.nightshift
+      T3CODE_MOBILE_VERSION: "0.4.0"
+      NODE_OPTIONS: "--max-old-space-size=4096"
       EXPECTED: "98e9bd6005f3b5ab66b408a5bb45e3767fbc01af"
     steps:
       - uses: eas/checkout
@@ -41,3 +53,31 @@ jobs:
           runtime="$(bash scripts/fork-mobile-ota.sh --print-runtime)"
           echo "Runtime $runtime"
           test "$runtime" = "$EXPECTED"
+      - name: Verify actual iOS export
+        run: |
+          set -e
+          source "$HOME/.nvm/nvm.sh"
+          nvm use 26.14.0
+          cd source/apps/mobile
+          export EXPO_PUBLIC_WORKSPACE_ORIGIN="$NIGHTSHIFT_WORKSPACE_ORIGIN"
+          npx --no-install expo export --platform ios --output-dir dist --dump-assetmap
+          node <<'JS'
+          const fs = require('node:fs');
+          const file = require('./dist/metadata.json').fileMetadata.ios.bundle;
+          const origin = 'https://cloud.nightshift-connect.com';
+          if (process.env.EXPO_PUBLIC_WORKSPACE_ORIGIN !== origin ||
+              !fs.readFileSync('dist/' + file).includes(Buffer.from(origin))) {
+            throw Error('Missing production workspace in iOS bundle');
+          }
+          console.log('Verified workspace in iOS bundle');
+          JS
+      - name: Publish this verified export
+        if: ${{ inputs.publish == true }}
+        run: |
+          set -e
+          source "$HOME/.nvm/nvm.sh"
+          nvm use 26.14.0
+          cd source/apps/mobile
+          export EXPO_PUBLIC_WORKSPACE_ORIGIN="$NIGHTSHIFT_WORKSPACE_ORIGIN"
+          export EAS_NO_VCS=1 EXPO_NO_GIT_STATUS=1
+          npx --yes eas-cli@21.8.0 update --channel nightshift --platform ios --non-interactive --environment production --message "$NIGHTSHIFT_UPDATE_MESSAGE" --skip-bundler --input-dir dist

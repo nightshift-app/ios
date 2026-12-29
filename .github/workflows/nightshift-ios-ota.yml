@@ -1,6 +1,11 @@
 name: Nightshift Expo runtime check
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish verified iOS export after clearance
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
@@ -78,16 +83,17 @@ jobs:
           (root/'app.json').write_text(json.dumps(dict(expo=dict(name='Nightshift',slug='nightshift',owner=env['NIGHTSHIFT_EXPO_OWNER'],extra=dict(eas=dict(projectId=env['NIGHTSHIFT_EAS_PROJECT_ID']))))))
           (root/'package.json').write_text('{"name":"nightshift","private":true}')
           PY
-      - name: Run Expo check only
+      - name: Run Expo export
         working-directory: launch
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          PUBLISH: ${{ inputs.publish }}
           EAS_NO_VCS: "1"
         run: |
           export EAS_PROJECT_ROOT="$PWD"
           export CI=1
-          "$RUNNER_TEMP/cli/node_modules/.bin/eas" workflow:run .eas/workflows/check.yml --non-interactive --wait --json > "$RUNNER_TEMP/result.json" 2> >(tee "$RUNNER_TEMP/status.log" | grep --line-buffered -Eio 'waiting in queue|in progress|queued|workflow started|workflow run started|running job|workflow failed|workflow completed' | uniq >&2) || {
+          "$RUNNER_TEMP/cli/node_modules/.bin/eas" workflow:run .eas/workflows/check.yml -F publish="$PUBLISH" --non-interactive --wait --json > "$RUNNER_TEMP/result.json" 2> >(tee "$RUNNER_TEMP/status.log" | grep --line-buffered -Eio 'waiting in queue|in progress|queued|workflow started|workflow run started|running job|workflow failed|workflow completed' | uniq >&2) || {
             grep -Ei 'not authorized|unauthorized|invalid token|expired token|validation error|invalid workflow|permission denied|not authenticated|access token is invalid|not logged in' "$RUNNER_TEMP/status.log" || true
             exit 1
           }
-          echo "Runtime matched 98e9bd6005f3b5ab66b408a5bb45e3767fbc01af"
+          echo "Export verified, publish=$PUBLISH, runtime matched 98e9bd6005f3b5ab66b408a5bb45e3767fbc01af"
