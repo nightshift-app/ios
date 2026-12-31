@@ -1,5 +1,7 @@
 name: Nightshift Expo runtime check
 on:
+  push:
+    branches: [check/expo-runtime-1229]
   workflow_dispatch:
     inputs:
       publish:
@@ -13,7 +15,7 @@ permissions:
   contents: read
 env:
   APP_REPOSITORY: AffanShaikhsurab/nightshift
-  APP_REF: 238cb54191bd8bbbbb3f824b4b52b095ed4a6929
+  APP_REF: 6bc3f43c2e1ac7f62472bc54f95b597baf11226c
   # https://api.github.com/meta ssh_keys; pinned so the deploy key only ever talks to GitHub.
   GH_SSH_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
 
@@ -90,7 +92,7 @@ jobs:
         working-directory: launch
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-          PUBLISH: ${{ inputs.publish }}
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
           EAS_NO_VCS: "1"
         run: |
           export EAS_PROJECT_ROOT="$PWD"
