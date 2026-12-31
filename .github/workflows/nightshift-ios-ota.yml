@@ -1,7 +1,5 @@
 name: Nightshift Expo runtime check
 on:
-  push:
-    branches: [check/expo-runtime-1229]
   workflow_dispatch:
     inputs:
       publish:
@@ -92,7 +90,7 @@ jobs:
         working-directory: launch
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-          PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+          PUBLISH: ${{ inputs.publish }}
           EAS_NO_VCS: "1"
         run: |
           export EAS_PROJECT_ROOT="$PWD"
