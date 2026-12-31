@@ -18,6 +18,10 @@ on:
         description: Build an encrypted Nightshift Dev IPA for Metro without publishing
         type: boolean
         default: false
+      force_build:
+        description: Build a new unsigned IPA even when the runtime matches (by-hand founder request)
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -26,6 +30,7 @@ concurrency:
 env:
   APP_REPOSITORY: AffanShaikhsurab/nightshift
   DEVELOPMENT: ${{ inputs.development }}
+  FORCE_BUILD: ${{ inputs.force_build }}
   APP_REF: ${{ inputs.ref || 'main' }}
   # https://api.github.com/meta ssh_keys; pinned so the deploy key only ever talks to GitHub.
   GH_SSH_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
@@ -75,7 +80,7 @@ jobs:
           sha="$(git -C app rev-parse FETCH_HEAD)"
           last="$(cat feed/last-sha 2>/dev/null || true)"
           run=true
-          if [ "$sha" = "$last" ] && [ "$DEVELOPMENT" != true ]; then run=false; fi
+          if [ "$sha" = "$last" ] && [ "$DEVELOPMENT" != true ] && [ "$FORCE_BUILD" != true ]; then run=false; fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "head $sha, last shipped ${last:-none}, run $run"
@@ -103,6 +108,7 @@ jobs:
       NIGHTSHIFT_RELAY_URL: ${{ vars.NIGHTSHIFT_RELAY_URL }}
       NIGHTSHIFT_CLERK_PUBLISHABLE_KEY: ${{ vars.NIGHTSHIFT_CLERK_PUBLISHABLE_KEY }}
       NIGHTSHIFT_CLERK_JWT_TEMPLATE: ${{ vars.NIGHTSHIFT_CLERK_JWT_TEMPLATE }}
+      NIGHTSHIFT_WORKSPACE_ORIGIN: ${{ vars.NIGHTSHIFT_WORKSPACE_ORIGIN }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -235,7 +241,7 @@ jobs:
             const installed = app?.versions?.[0]?.runtimeVersion;
             if (app?.bundleIdentifier !== "com.affanshaikhsurab.nightshift" || !valid(installed))
               throw Error("Invalid SideStore release");
-            if (installed === candidate) mode = "ota";
+            if (installed === candidate && process.env.FORCE_BUILD !== "true") mode = "ota";
           } else if (fs.existsSync("feed/last-sha")) {
             throw Error("Missing SideStore feed for existing installation");
           }
